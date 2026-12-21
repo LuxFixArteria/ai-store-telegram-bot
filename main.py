@@ -53,6 +53,8 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS processed(id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,customer INTEGER,target INTEGER,sku TEXT,delta INTEGER,qid INTEGER,stamp TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE INDEX IF NOT EXISTS totals ON movements(customer,sku);
+    CREATE TABLE IF NOT EXISTS stock_labels(id INTEGER PRIMARY KEY,sku TEXT NOT NULL,label TEXT NOT NULL UNIQUE,used_by INTEGER);
+    CREATE INDEX IF NOT EXISTS available_labels ON stock_labels(sku,used_by,id);
     CREATE TABLE IF NOT EXISTS pending(token TEXT PRIMARY KEY,target INTEGER,sku TEXT,delta INTEGER,before_value INTEGER,payload TEXT,expires INTEGER);
     UPDATE queue SET status='unknown' WHERE status='sending';
     UPDATE queue SET body='' WHERE id IN (SELECT qid FROM movements WHERE sku!='') AND status!='queued';
@@ -544,6 +546,54 @@ def manage(db, uid, action, msg, typing):
         waiting(db, uid, action)
         return screen(title, body, row("Отмена", "a:panel"))
 
+    if op == "labels" and parts[-1] in ("plus", "bundle"):
+        sku = parts[-1]
+        labels = [
+            r[0]
+            for r in db.execute(
+                "SELECT label FROM stock_labels WHERE sku=? AND used_by IS NULL ORDER BY id LIMIT 50",
+                (sku,),
+            )
+        ]
+        return screen(
+            "Метки · " + PRODUCTS[sku][0],
+            (
+                "Первые 50 по порядку выдачи\n" + "\n".join(labels)
+                if labels
+                else "Метки пока не добавлены."
+            ),
+            row("Назад · Товар", "a:m:item:" + sku),
+        )
+    if op == "batch" and typing and len(parts) == 4 and parts[1] in ("plus", "bundle"):
+        sku = parts[1]
+        before, delta = map(int, parts[2:])
+        labels = [x.strip().casefold() for x in text.splitlines() if x.strip()]
+        if len(labels) != delta or any(
+            not re.fullmatch(r"[a-zа-яё0-9_-]{1,32}", x) or x.isdigit() for x in labels
+        ):
+            return ask(
+                "Проверьте список",
+                f"Нужно {delta} меток, получено {len(labels)}. Одна на строку, например Plus-01. До 32 букв, цифр, дефисов или подчёркиваний. Без данных входа.",
+            )
+        if len(set(labels)) != delta or any(
+            db.execute("SELECT 1 FROM stock_labels WHERE label=?", (x,)).fetchone()
+            for x in labels
+        ):
+            return ask(
+                "Повтор метки",
+                "Укажите уникальную метку каждого аккаунта и отправьте весь список заново.",
+            )
+        token = secrets.token_hex(12)
+        db.execute(
+            "INSERT INTO pending VALUES(?,?,?,?,?,?,?)",
+            (token, 0, sku, delta, before, json.dumps(labels), int(time.time()) + 600),
+        )
+        return screen(
+            PRODUCTS[sku][0],
+            f"Склад · {before} → {before+delta}\n\n" + "\n".join(labels),
+            row("Подтвердить", "a:m:ok:" + token),
+            row("Отмена", "a:m:item:" + sku),
+        )
     if op == "log":
         return screen(
             "Журнал",
@@ -629,6 +679,14 @@ def manage(db, uid, action, msg, typing):
         after = before + delta
         if before != p["before_value"] or after < 0:
             return screen("Отменено", "Остаток изменился. Проверьте данные.", panel)
+        if sku in ("plus", "bundle") and delta > 0:
+            labels = json.loads(p["payload"] or "[]")
+            if len(labels) != delta or target:
+                return screen("Отменено", "Нужны метки аккаунтов.", back)
+            db.executemany(
+                "INSERT INTO stock_labels(sku,label) VALUES(?,?)",
+                [(sku, x) for x in labels],
+            )
         qid = None
         if target:
             ru = (
@@ -661,6 +719,11 @@ def manage(db, uid, action, msg, typing):
             "INSERT INTO movements(customer,target,sku,delta,qid) VALUES(?,?,?,?,?)",
             (customer, target, sku, delta, qid),
         ).lastrowid
+        if sku in ("plus", "bundle") and delta < 0:
+            db.execute(
+                "UPDATE stock_labels SET used_by=? WHERE id IN (SELECT id FROM stock_labels WHERE sku=? AND used_by IS NULL ORDER BY id LIMIT ?)",
+                (mid, sku, -delta),
+            )
         return screen(
             f"Операция №{mid}",
             ("Остаток   " + str(after) + " шт." if sku else "Баланс   " + money(after))
@@ -722,6 +785,11 @@ def manage(db, uid, action, msg, typing):
                     button("− Убрать", "a:m:sub:" + sku, "danger"),
                 ],
                 row("Задать количество", "a:m:set:" + sku),
+                *(
+                    [row("Метки аккаунтов", "a:m:labels:" + sku)]
+                    if sku != "activation"
+                    else []
+                ),
                 back,
             )
         if op == "send":
@@ -734,6 +802,12 @@ def manage(db, uid, action, msg, typing):
                 )
             payload = text
             delta = -1
+            label = db.execute(
+                "SELECT label FROM stock_labels WHERE sku=? AND used_by IS NULL ORDER BY id LIMIT 1",
+                (sku,),
+            ).fetchone()
+            if label:
+                name += " · " + label[0]
         else:
             title = {"set": "Новый остаток", "add": "Добавить", "sub": "Убрать"}[op]
             if not typing or not re.fullmatch("[0-9]{1,6}", text):
@@ -745,6 +819,18 @@ def manage(db, uid, action, msg, typing):
                 int(text) - before
                 if op == "set"
                 else int(text) * (1 if op == "add" else -1)
+            )
+        if sku in ("plus", "bundle") and delta > 0:
+            if delta > 50:
+                return ask(
+                    name,
+                    "За один раз можно добавить до 50 аккаунтов. Введите количество заново.",
+                )
+            waiting(db, uid, f"a:m:batch:{sku}:{before}:{delta}")
+            return screen(
+                name,
+                f"Введите {delta} уникальных меток одним сообщением, по одной на строку. Например Plus-01. Не отправляйте логины, пароли и коды входа.",
+                row("Отмена", "a:m:item:" + sku),
             )
         note = f"{name}\nСклад   {before} → <b>{before+delta} шт.</b>"
     elif op in ("credit", "debit") and target:
@@ -1121,6 +1207,10 @@ def deliver(db, limit=12):
                     mid, sku = delivery
                     if status == "failed":
                         db.execute(
+                            "UPDATE stock_labels SET used_by=NULL WHERE used_by=?",
+                            (mid,),
+                        )
+                        db.execute(
                             "INSERT INTO movements(customer,target,sku,delta) VALUES(0,0,?,1)",
                             (sku,),
                         )
@@ -1393,7 +1483,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v9 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v10 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(
