@@ -91,14 +91,14 @@ def confirm(page):
 
 
 assert "danger" in str(click(U, "shop"))
-assert "85948333" not in str(click(U, "item:plus"))
+assert "pay:plus" in str(click(U, "item:plus"))
 click(A, "a:m:add:plus")
 key = confirm(act(A, "2"))
 assert "Нет доступа" in click(U, key)["text"]
 click(A, key)
 click(A, key)
 assert m.total(db, 0, "plus") == 2
-assert "85948333" in str(click(U, "item:plus"))
+assert "url" not in str(click(U, "item:plus")["reply_markup"])
 assert click(U, "shop")["reply_markup"]["inline_keyboard"][0][0]["style"] == "success"
 act(V, "/start ref_202")
 assert "1" in click(U, "ref")["text"]
@@ -198,3 +198,60 @@ for failure, expected in [(reject, 1), (timeout, 0)]:
     drain()
     assert m.total(db, 0, "plus") == expected
 print("PASS: failed delivery rollback and ambiguous timeout")
+
+assert "item:bundle" in str(click(U, "section:chatgpt"))
+assert "item:activation" not in str(click(U, "section:chatgpt"))
+assert "item:activation" in str(click(U, "section:codex"))
+for lang in ("ru", "en"):
+    click(U, lang)
+    for sku in m.PRODUCTS:
+        card = click(U, "item:" + sku)
+        assert "url" not in str(card["reply_markup"])
+        start = len(log)
+        alert = click(U, "pay:" + sku)
+        assert (
+            len(log) == start + 1 and alert["show_alert"] and "Platega" in alert["text"]
+        )
+assert "Нет доступа" in click(V, "a:install")["text"]
+
+
+def icons_api(method, **kw):
+    if method == "getStickerSet":
+        return {"stickers": [{"custom_emoji_id": "123"}, {"custom_emoji_id": "456"}]}
+    return api(method, **kw)
+
+
+m.call = icons_api
+assert "123" in str(click(A, "a:install"))
+assert "456" in str(click(U, "section:codex"))
+
+
+def restricted(method, **kw):
+    if "icon_custom_emoji_id" in str(kw):
+        raise m.APIError(400)
+    return api(method, **kw)
+
+
+m.call = restricted
+assert "icon_custom_emoji_id" not in str(click(U, "shop"))
+assert m.pref(db, "logos") == "off"
+print("PASS: sections, payment alerts, logo permissions and fallback")
+
+from unittest.mock import patch
+
+with patch.object(m, "TOKEN", "fake"), patch.object(
+    m.http, "post"
+) as upload, patch.object(
+    m,
+    "call",
+    side_effect=[
+        m.APIError(400),
+        {"stickers": [{"custom_emoji_id": "123"}, {"custom_emoji_id": "456"}]},
+    ],
+):
+    upload.return_value.json.return_value = {"ok": True}
+    assert m.install_icons("ExampleBot", A)["codex"] == "456"
+    for _, png, _ in upload.call_args.kwargs["files"].values():
+        assert png[16:24] == bytes.fromhex("0000006400000064")
+    assert upload.call_args.kwargs["data"]["sticker_type"] == "custom_emoji"
+print("PASS: custom emoji upload payload")

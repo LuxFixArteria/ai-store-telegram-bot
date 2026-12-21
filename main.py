@@ -1,5 +1,7 @@
 """Falling Soul Shop • private chat only, no in-bot payments."""
 
+import json
+from pathlib import Path
 import hashlib
 import html
 import logging
@@ -16,9 +18,9 @@ DB = os.getenv("DB_PATH") or os.path.join(os.getenv("DATA_DIR") or ".", "store.s
 http = requests.Session()
 OWNER_HASH = "6f262f25493e434013e14261c416e18871c1e05c328ade7e6c97f71385b44fd3"
 PRODUCTS = {
-    "plus": ("ChatGPT Plus", "85948333"),
-    "bundle": ("ChatGPT Plus + Codex", "85948340"),
-    "activation": ("Активация Codex", None),
+    "plus": ("ChatGPT Plus", "chatgpt"),
+    "bundle": ("ChatGPT Plus + Codex", "chatgpt"),
+    "activation": ("Активация Codex", "codex"),
 }
 
 
@@ -275,41 +277,72 @@ def accepted(db, uid, action, msg, bot):
         )
     if action.startswith("a:"):
         return admin_page(db, uid, action, msg, typing)
-    if action == "shop" or action.startswith(("item:", "stars:")):
-        if action.startswith("item:") and action[5:] in PRODUCTS:
-            sku = action[5:]
-            name, offer = PRODUCTS[sku]
-            n = total(db, 0, sku)
-            links = []
-            if active and n and offer:
-                links.append(
-                    row(
-                        "FunPay ↗",
-                        "https://funpay.com/lots/offer?id=" + offer,
-                        "success",
-                    )
-                )
+    if action == "shop" or action.startswith(("section:", "item:", "stars:")):
+        ru = user["lang"] == "ru"
+        back = row(tr("‹ Все разделы", "‹ All sections"), "shop")
+        key = action.partition(":")[2]
+        if action.startswith("item:") and key in PRODUCTS:
+            name, group = PRODUCTS[key]
+            if key == "activation" and not ru:
+                name = "Codex activation"
+            n = total(db, 0, key)
+            note = (
+                tr("Стоимость", "Price") + f"    <b>{review.PRICES[key]//100} ₽</b>\n"
+            )
+            note += (
+                tr("В наличии", "Available") + f"    <b>{n}</b>"
+                if n
+                else tr("Нет в наличии", "Sold out")
+            )
+            note += "\n\n" + tr(
+                "Оплата пока недоступна.", "Payment is currently unavailable."
+            )
             return screen(
                 name,
-                f"{review.PRICES[sku]//100} ₽  ·  {n} "
-                + tr("шт.", "left")
-                + ("\n" + tr("Заказы на паузе", "Orders paused") if not active else ""),
-                *links,
-                helpbtn,
-                row(tr("‹ Каталог", "‹ Catalog"), "shop"),
+                note,
+                row(
+                    tr("Оплата · Platega", "Payment · Platega"), "pay:" + key, "primary"
+                ),
+                [
+                    button("‹ " + GROUPS[group], "section:" + group),
+                    button(tr("Поддержка", "Support"), "help"),
+                ],
+                home,
+            )
+        if action.startswith("section:") and key in GROUPS:
+            return screen(
+                GROUPS[key],
+                (
+                    tr("Подписки и комплекты", "Subscriptions and bundles")
+                    if key == "chatgpt"
+                    else tr("Услуги активации", "Activation services")
+                ),
+                *inventory(db, "item:", ru, key),
+                back,
+                home,
+            )
+        rows = []
+        for group, name in GROUPS.items():
+            n = sum(total(db, 0, k) for k, (_, g) in PRODUCTS.items() if g == group)
+            label = (
+                (str(n) + tr(" шт.", " left")) if n else tr("нет в наличии", "sold out")
+            )
+            rows.append(
+                row(
+                    f"{name}   ·   {label}",
+                    "section:" + group,
+                    "success" if n else "danger",
+                )
             )
         return screen(
             tr("Каталог", "Catalog"),
-            (
-                tr("Выберите товар", "Select an item")
-                if active
-                else tr(
-                    "Заказы на паузе. Доступен просмотр.", "Orders paused. Browse only."
-                )
-            ),
-            *inventory(db, "item:", user["lang"] == "ru"),
-            row(tr("Обновить", "Refresh"), "shop"),
-            helpbtn,
+            tr("Выберите раздел", "Choose a section")
+            + ("\n" + tr("Заказы на паузе", "Orders paused") if not active else ""),
+            *rows,
+            [
+                button(tr("Все цены", "Prices"), "prices"),
+                button(tr("Обновить", "Refresh"), "shop"),
+            ],
             home,
         )
     if action in ("privacy", "terms", "info", "prices"):
@@ -357,17 +390,33 @@ def accepted(db, uid, action, msg, bot):
         else t("Заказы на паузе", "Orders paused")
     )
     keys = [
-        row(t("Открыть магазин", "Open store"), "shop", "success"),
+        row(t("Все товары", "All products"), "shop", "primary"),
+        [
+            button(
+                name,
+                "section:" + group,
+                (
+                    "success"
+                    if any(
+                        total(db, 0, k) for k, (_, g) in PRODUCTS.items() if g == group
+                    )
+                    else "danger"
+                ),
+            )
+            for group, name in GROUPS.items()
+        ],
         [
             button(t("Профиль", "Profile"), "profile"),
-            button(t("Поддержка", "Support"), "help", "primary"),
+            button(t("Поддержка", "Support"), "help"),
         ],
         [
             button(t("Приглашения", "Invites"), "ref"),
             button(t("Настройки", "Settings"), "lang"),
         ],
-        row(t("Баланс", "Balance") + "  ·  " + money(total(db, uid)), "balance"),
-        row(t("Цены и тарифы", "Prices"), "prices"),
+        [
+            button(t("Баланс", "Balance") + " · " + money(total(db, uid)), "balance"),
+            button(t("Цены и тарифы", "Prices"), "prices"),
+        ],
         row(t("Политика конфиденциальности", "Privacy policy"), "privacy"),
         row(t("Пользовательское соглашение", "Terms of use"), "terms"),
     ]
@@ -392,9 +441,11 @@ def total(db, customer=0, sku=""):
     ).fetchone()[0]
 
 
-def inventory(db, prefix, ru=True):
+def inventory(db, prefix, ru=True, group=None):
     rows = []
-    for sku, (name, _) in PRODUCTS.items():
+    for sku, (name, category) in PRODUCTS.items():
+        if group and group != category:
+            continue
         n = total(db, 0, sku)
         label = str(n) + " шт." if ru else str(n) + " left"
         if not n:
@@ -663,6 +714,17 @@ def admin_page(db, uid, action, msg, typing):
     count = lambda sql, *params: db.execute(sql, params).fetchone()[0]
     if action.startswith("a:m:"):
         return manage(db, uid, action, msg, typing)
+    if action == "a:icons":
+        return screen(
+            "Логотипы",
+            "Создать или подключить набор ChatGPT и Codex от имени владельца бота? Для показа нужен доступ к кастомным эмодзи.",
+            row("Подключить набор", "a:install", "primary"),
+            row("Выключить значки", "a:plain"),
+            panel,
+        )
+    if action == "a:plain":
+        put(db, "logos", "off")
+        return screen("Логотипы", "Значки выключены.", panel)
     if action == "a:panel":
         active = pref(db, "open") == "yes"
         stats = (
@@ -678,6 +740,7 @@ def admin_page(db, uid, action, msg, typing):
                 button("Склад", "a:m:stock", "primary"),
             ],
             [button("Входящие", "a:list:0"), button("Журнал", "a:m:log")],
+            row("Логотипы каталога", "a:icons"),
             [button("Объявление", "a:post"), button("Отчёты", "a:stats")],
             row(
                 "Приостановить заказы" if active else "Открыть каталог",
@@ -991,6 +1054,69 @@ def deliver(db, limit=12):
         time.sleep(0.06)
 
 
+GROUPS = {"chatgpt": "ChatGPT", "codex": "Codex"}
+
+
+def install_icons(bot, uid):
+    if not admin(uid):
+        raise PermissionError
+    name = "FS_AI_by_" + bot
+    try:
+        pack = call("getStickerSet", name=name)
+    except APIError as exc:
+        if exc.args[0] != 400:
+            raise
+        stickers = [
+            {"sticker": "attach://" + k, "format": "static", "emoji_list": [e]}
+            for k, e in zip(GROUPS, ["🤖", "💻"])
+        ]
+        files = {
+            k: (
+                k + ".png",
+                (Path(__file__).parent / "icons" / (k + ".png")).read_bytes(),
+                "image/png",
+            )
+            for k in GROUPS
+        }
+        result = http.post(
+            "https://api.telegram.org/bot" + TOKEN + "/createNewStickerSet",
+            data=dict(
+                user_id=uid,
+                name=name,
+                title="Falling Soul · AI",
+                sticker_type="custom_emoji",
+                stickers=json.dumps(stickers),
+            ),
+            files=files,
+            timeout=(8, 45),
+        ).json()
+        if not result.get("ok"):
+            raise APIError(result.get("error_code"))
+        pack = call("getStickerSet", name=name)
+    if len(pack["stickers"]) != 2:
+        raise ValueError
+    return {k: x["custom_emoji_id"] for k, x in zip(GROUPS, pack["stickers"])}
+
+
+def decorate(db, keys):
+    if pref(db, "logos") != "on":
+        return
+    for line in keys:
+        for b in line:
+            data = b.get("callback_data", "")
+            sku = data.split(":")[-1]
+            if data.startswith("section:"):
+                group = sku
+            elif (
+                data.startswith(("item:", "a:m:item:", "a:m:send:")) and sku in PRODUCTS
+            ):
+                group = PRODUCTS[sku][1]
+            else:
+                continue
+            if group in GROUPS and pref(db, "icon:" + group):
+                b["icon_custom_emoji_id"] = pref(db, "icon:" + group)
+
+
 def handle(db, u, bot):
     if "pre_checkout_query" in u:
         call(
@@ -1006,6 +1132,24 @@ def handle(db, u, bot):
     chat = msg.get("chat", {})
     if not uid or chat.get("type") != "private" or uid != chat.get("id"):
         return
+    data = cb.get("data", "")
+    if data.startswith(("pay:", "stars:")):
+        lang = db.execute("SELECT lang FROM users WHERE uid=?", (uid,)).fetchone()
+        alert = (
+            "Payment via Platega is being set up. Payments are currently disabled."
+            if lang and lang[0] == "en"
+            else "Оплата через Platega уже настраивается. Сейчас оплатить нельзя."
+        )
+        try:
+            call(
+                "answerCallbackQuery",
+                callback_query_id=cb["id"],
+                show_alert=True,
+                text=alert,
+            )
+        except (APIError, requests.RequestException):
+            pass
+        return
     if cb:
         try:
             call("answerCallbackQuery", callback_query_id=cb["id"])
@@ -1017,6 +1161,26 @@ def handle(db, u, bot):
         ).rowcount:
             return
         body, keys = accepted(db, uid, cb.get("data") if cb else None, msg, bot)
+    if data == "a:install" and admin(uid):
+        try:
+            icons = install_icons(bot, uid)
+            with db:
+                for k, v in icons.items():
+                    put(db, "icon:" + k, v)
+                put(db, "logos", "on")
+            body, keys = screen(
+                "Логотипы",
+                "Набор подключён. Проверьте кнопки.",
+                *[row(v, "section:" + k) for k, v in GROUPS.items()],
+                row("Управление", "a:panel"),
+            )
+        except (APIError, requests.RequestException, OSError, ValueError, KeyError):
+            body, keys = screen(
+                "Логотипы",
+                "Не удалось подключить набор. Проверьте доступ и повторите позже.",
+                row("Управление", "a:panel"),
+            )
+    decorate(db, keys)
     args = dict(
         chat_id=uid,
         text=body,
@@ -1029,9 +1193,27 @@ def handle(db, u, bot):
         and not msg.get("photo")
         and not cb.get("data", "").startswith(("a:reply:", "a:view:", "help"))
     ):
-        call("editMessageText", message_id=msg["message_id"], **args)
+        method = "editMessageText"
+        args["message_id"] = msg["message_id"]
     else:
-        call("sendMessage", **args)
+        method = "sendMessage"
+    try:
+        call(method, **args)
+    except APIError as exc:
+        if exc.args[0] != 400 or not any(
+            "icon_custom_emoji_id" in b for line in keys for b in line
+        ):
+            raise
+        for line in keys:
+            for b in line:
+                b.pop("icon_custom_emoji_id", None)
+        if data == "a:install":
+            args["text"] = (
+                "Telegram не разрешил показ значков. Проверьте Premium владельца."
+            )
+        call(method, **args)
+        with db:
+            put(db, "logos", "off")
 
 
 def main():
