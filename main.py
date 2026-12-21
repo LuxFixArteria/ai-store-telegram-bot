@@ -56,6 +56,7 @@ def connect(path):
     CREATE INDEX IF NOT EXISTS totals ON movements(customer,sku);
     CREATE TABLE IF NOT EXISTS stock_labels(id INTEGER PRIMARY KEY,sku TEXT NOT NULL,label TEXT NOT NULL UNIQUE,used_by INTEGER);
     CREATE INDEX IF NOT EXISTS available_labels ON stock_labels(sku,used_by,id);
+    CREATE TABLE IF NOT EXISTS panel_notice(qid INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS staff(uid INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS broadcast_owner(aid INTEGER PRIMARY KEY, actor INTEGER);
     CREATE TABLE IF NOT EXISTS staff_pending(actor INTEGER,token TEXT PRIMARY KEY,target INTEGER,sku TEXT,delta INTEGER,before_value INTEGER,payload TEXT,expires INTEGER);
@@ -153,7 +154,9 @@ def accepted(db, uid, action, msg, bot):
             if admin(uid)
             else None
         )
-        if raw.startswith("/"):
+        if raw == "/start admin" and can_manage(db, uid):
+            action = "a:panel"
+        elif raw.startswith("/"):
             action = {
                 "/admin": "a:panel",
                 "/support": "help",
@@ -899,10 +902,30 @@ def manage(db, uid, action, msg, typing):
     )
 
 
+def queue_panel(db, target):
+    db.execute(
+        "UPDATE queue SET status='skip' WHERE uid=? AND status='queued' AND id IN (SELECT qid FROM panel_notice)",
+        (target,),
+    )
+    enqueue(
+        db,
+        target,
+        "<b>Доступ администратора активен</b>\nОткройте панель кнопкой ниже или командой /admin.",
+    )
+    db.execute("INSERT INTO panel_notice VALUES(last_insert_rowid())")
+
+
 def roles(db, uid, action, msg, typing):
     if not admin(uid):
         raise PermissionError
     back = row("Назад · Администраторы", "a:roles")
+    resend = re.fullmatch(r"a:roles:resend:([1-9][0-9]{0,15})", action)
+    if resend:
+        target = int(resend[1])
+        if not db.execute("SELECT 1 FROM staff WHERE uid=?", (target,)).fetchone():
+            return screen("Доступ", "Права отозваны.", back)
+        queue_panel(db, target)
+        return screen("Доступ", f"Повторная отправка панели · {target}", back)
     if action.startswith("a:roles:ok:"):
         change = db.execute(
             "SELECT * FROM staff_pending WHERE actor=? AND token=? AND sku='role' AND expires>?",
@@ -915,6 +938,13 @@ def roles(db, uid, action, msg, typing):
         if admin(target):
             return screen("Доступ", "Права владельца защищены.", back)
         grant = change["delta"] == 1
+        if grant:
+            queue_panel(db, target)
+        else:
+            db.execute(
+                "UPDATE queue SET status='skip' WHERE uid=? AND status='queued' AND id IN (SELECT qid FROM panel_notice)",
+                (target,),
+            )
         db.execute(
             (
                 "INSERT OR IGNORE INTO staff VALUES(?)"
@@ -951,6 +981,11 @@ def roles(db, uid, action, msg, typing):
             return screen(
                 title,
                 "Уже администратор." if grant else "Нет прав администратора.",
+                *(
+                    [row("Отправить панель повторно", f"a:roles:resend:{target}")]
+                    if grant
+                    else []
+                ),
                 back,
             )
         token = secrets.token_hex(12)
@@ -994,6 +1029,10 @@ def roles(db, uid, action, msg, typing):
         "\n".join(lines) or "Назначенных администраторов нет.",
         row("Выдать по ID", "a:roles:add"),
         row("Отозвать по ID", "a:roles:remove"),
+        *[
+            row(f"Отправить панель · {r[0]}", f"a:roles:resend:{r[0]}")
+            for r in users[:20]
+        ],
         *nav,
         row("Назад · Управление", "a:panel"),
     )
@@ -1295,7 +1334,7 @@ def deliver(db, limit=12):
                 (recipient,),
             )
     for r in db.execute(
-        "SELECT * FROM queue WHERE status='queued' AND uid IS NOT NULL AND retry<=? ORDER BY aid IS NOT NULL,id LIMIT ?",
+        "SELECT * FROM queue WHERE status='queued' AND uid IS NOT NULL AND retry<=? ORDER BY id IN (SELECT qid FROM panel_notice) DESC, aid IS NOT NULL,id LIMIT ?",
         (int(time.time()), limit),
     ).fetchall():
         with db:
@@ -1305,6 +1344,13 @@ def deliver(db, limit=12):
             ).rowcount:
                 continue
         uid = r["uid"]
+        notice = db.execute(
+            "SELECT 1 FROM panel_notice WHERE qid=?", (r["id"],)
+        ).fetchone()
+        if notice and not can_manage(db, uid):
+            with db:
+                db.execute("UPDATE queue SET status='skip' WHERE id=?", (r["id"],))
+            continue
         status = "sent"
         result = None
         if (
@@ -1314,6 +1360,10 @@ def deliver(db, limit=12):
             status = "skip"
         else:
             args = dict(chat_id=uid, parse_mode="HTML")
+            if notice:
+                args["reply_markup"] = ui.keyboard(
+                    button("Открыть админ-панель", "a:panel")
+                )
             if r["tid"]:
                 keys = (
                     card(r["tid"])
@@ -1342,6 +1392,13 @@ def deliver(db, limit=12):
                 "UPDATE queue SET status=?,retry=? WHERE id=?",
                 (status, int(time.time()) + 5, r["id"]),
             )
+            if notice and status != "queued" and recipient:
+                info = {
+                    "sent": "Telegram принял сообщение с кнопкой.",
+                    "failed": "Telegram отклонил сообщение. Проверьте ID и попросите пользователя открыть бота, разблокировать его и нажать /start.",
+                    "unknown": "Доставка не подтверждена. Проверьте /admin перед повторной отправкой.",
+                }
+                enqueue(db, recipient, f"Администратор · {uid}\n" + info[status])
             if status in ("failed", "unknown"):
                 delivery = db.execute(
                     "SELECT id,sku FROM movements WHERE qid=? AND sku!=''", (r["id"],)
@@ -1626,7 +1683,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v11 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v12 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(

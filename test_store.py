@@ -463,3 +463,34 @@ assert m.price_list(db)["plus"] == 22200
 print(
     "PASS: owner-only grant/revoke, replay, independent operations and revoked access"
 )
+
+assert (
+    num(
+        "SELECT count(*) FROM queue JOIN panel_notice ON queue.id=panel_notice.qid WHERE status='queued'"
+    )
+    == 0
+)
+click(A, "a:roles:add")
+fresh = confirm(act(A, str(V)))
+click(A, fresh)
+click(A, fresh)
+m.deliver(db, 1)
+assert log[-1][1]["chat_id"] == V and confirm(log[-1][1]) == "a:panel"
+drain()
+assert any(
+    x.get("chat_id") == A and "Telegram принял" in x.get("text", "") for _, x in log
+)
+assert "a:m:stock" in str(click(V, "a:panel"))
+assert "a:m:stock" in str(act(V, "/start admin"))
+assert "a:m:stock" not in str(act(U, "/start admin"))
+assert "Только владелец" in click(V, "a:roles:resend:303")["text"]
+assert "a:roles:resend:303" in str(click(A, "a:roles"))
+click(A, "a:roles:resend:303")
+m.call = reject
+m.deliver(db, 1)
+m.call = api
+drain()
+assert "отклонил" in log[-1][1]["text"] and m.can_manage(db, V)
+print(
+    "PASS: instant panel, revoke before delivery, duplicate grant, owner feedback, direct access"
+)
