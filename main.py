@@ -439,29 +439,36 @@ def accepted(db, uid, action, msg, bot):
     def t(r, e):
         return r if ru else e
 
-    keys = [row(t("Все товары", "All products"), "shop", "primary")]
+    categories = []
     for group, name in GROUPS.items():
         stock = sum(total(db, 0, k) for k, (_, g) in PRODUCTS.items() if g == group)
-        keys.append(
-            row(
+        categories.append(
+            button(
                 f"{name} · {stock} " + t("шт.", "left"),
                 "section:" + group,
                 "success" if stock else "danger",
             )
         )
-    keys.extend(
+    keys = ui.HomeRows(
         [
-            row(t("Профиль", "Profile"), "profile"),
-            row(t("Поддержка", "Support"), "help"),
-            row(t("Приглашения", "Invites"), "ref"),
-            row(t("Настройки", "Settings"), "lang"),
-            row(
-                t("История баланса", "Balance history") + " · " + money(total(db, uid)),
-                "balance",
-            ),
-            row(t("Цены и тарифы", "Prices"), "prices"),
-            row(t("Конфиденциальность", "Privacy"), "privacy"),
-            row(t("Соглашение", "Terms"), "terms"),
+            row(t("Каталог", "Catalog"), "shop", "primary"),
+            categories,
+            [
+                button(t("Профиль", "Profile"), "profile"),
+                button(t("Поддержка", "Support"), "help"),
+            ],
+            [
+                button(
+                    t("Баланс", "Balance") + " · " + money(total(db, uid)), "balance"
+                ),
+                button(t("Цены и тарифы", "Prices"), "prices"),
+            ],
+            [
+                button(t("Приглашения", "Invites"), "ref"),
+                button(t("Настройки", "Settings"), "lang"),
+            ],
+            row(t("Политика конфиденциальности", "Privacy policy"), "privacy"),
+            row(t("Пользовательское соглашение", "Terms of use"), "terms"),
         ]
     )
     if admin(uid):
@@ -1100,7 +1107,7 @@ def deliver(db, limit=12):
                     if admin(uid)
                     else [row("Поддержка / Support", "help", "primary")]
                 )
-                args["reply_markup"] = ui.keyboard(*(b for line in keys for b in line))
+                args["reply_markup"] = ui.layout(keys)
             try:
                 if r["photo"]:
                     result = call(
@@ -1346,7 +1353,7 @@ def handle(db, u, bot):
                 row("Назад · Управление", "a:panel"),
             )
     decorate(db, keys)
-    markup = ui.keyboard(*(b for line in keys for b in line))
+    markup = ui.layout(keys)
     message = msg if cb else None
     try:
         ui.render(call, uid, body, markup, message)
@@ -1379,7 +1386,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v6 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v7 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(

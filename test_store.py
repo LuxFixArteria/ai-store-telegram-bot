@@ -361,18 +361,23 @@ for user, actions in [
         result = click(user, action)
         assert log[-1][0] == "editMessageText", action
         rows = result["reply_markup"]["inline_keyboard"]
-        assert all(len(row) == 1 for row in rows), action
+        if action == "home":
+            assert list(map(len, rows)) == [1, 2, 2, 2, 2, 1, 1]
+        else:
+            assert all(len(row) == 1 for row in rows), action
         if action != "home":
             assert "style" not in rows[-1][0], action
         for line in rows:
             assert "  ·" not in line[0]["text"]
             assert "·  " not in line[0]["text"]
-assert all(
-    len(line) == 1
-    for _, args in log
-    for line in args.get("reply_markup", {}).get("inline_keyboard", [])
-)
-print("PASS: one button per row, neutral back and in-place navigation")
+for who in (A, U):
+    rows = click(who, "ru")["reply_markup"]["inline_keyboard"]
+    assert list(map(len, rows)) == [1, 2, 2, 2, 2, 1, 1] + ([1] if who == A else [])
+    assert rows[0][0]["text"] == "Каталог"
+    assert rows[5][0]["text"] == "Политика конфиденциальности"
+    assert rows[6][0]["text"] == "Пользовательское соглашение"
+    assert [b["callback_data"] for b in rows[1]] == ["section:chatgpt", "section:codex"]
+print("PASS: paired home shortcuts, full document labels and in-place navigation")
 
 click(U, "ru")
 rows = click(U, "shop")["reply_markup"]["inline_keyboard"]

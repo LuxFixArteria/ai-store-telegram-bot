@@ -1,4 +1,4 @@
-"""Single-column Telegram Bot API UI. No framework required."""
+"""Adaptive Telegram Bot API UI. No framework required."""
 
 import os
 import re
@@ -80,3 +80,13 @@ def render(call, chat_id, text, markup, message=None):
         link_preview_options={"is_disabled": True},
         **args,
     )
+
+
+class HomeRows(list):
+    """Keep the paired shortcuts on the home screen intact."""
+
+
+def layout(rows):
+    if isinstance(rows, HomeRows):
+        return {"inline_keyboard": list(rows)}
+    return keyboard(*(item for line in rows for item in line))
