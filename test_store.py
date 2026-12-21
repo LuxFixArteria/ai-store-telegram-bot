@@ -1,29 +1,110 @@
+"""Offline regression tests. No token, network or production data."""
+
+import hashlib
 import main as m
-db=m.connect(":memory:")
-m.register(db,1,"")
-m.register(db,2,"/start ref_1")
-m.register(db,2,"/start ref_2")
-assert "друзей: 1" in m.page(db,1,"ref","demo")[0]
-for lang in ["ru","en"]:
-    m.page(db,1,lang,"demo")
-    body,keys=m.page(db,1,"home","demo")
-    assert [len(row) for row in keys]==[1,2,2,1,1,1,1]
-    for row in keys:
-        for b in row:
-            assert m.page(db,1,b["callback_data"],"demo")[0]
-assert "USDT" in m.page(db,1,"USDT","demo")[0]
-calls=[]
-m.call=lambda method,**kw:calls.append(method)
-msg={"from":{"id":1},"chat":{"id":1,"type":"private"},"message_id":5,"text":"/start"}
-m.handle(db,{"message":msg},"demo")
-m.handle(db,{"callback_query":{"from":{"id":1},"id":"a","message":msg,"data":"shop"}},"demo")
-assert calls==["sendMessage","answerCallbackQuery","editMessageText"]
-print("PASS")
-for lang in ("ru","en"):
-    m.page(db,1,lang,"demo")
-    _,keys=m.page(db,1,"shop","demo")
-    assert keys[0][0]["url"].endswith("85948333")
-    assert keys[1][0]["url"].endswith("85948340")
-    assert m.page(db,1,keys[2][0]["callback_data"],"demo")[1][0][0]["url"]==m.SHOP
-    assert m.page(db,1,"stars:plus","demo")[1][0][0]["url"]==keys[0][0]["url"]
-print("PASS: FunPay catalog and legacy buttons")
+from itertools import count
+
+A, U, V = 101, 202, 303
+m.OWNER_HASH = hashlib.sha256(str(A).encode()).hexdigest()
+db = m.connect(":memory:")
+ids = count(1)
+log = []
+
+
+def api(method, **kw):
+    log.append((method, kw))
+    return {"message_id": len(log)}
+
+
+m.call = api
+m.time.sleep = lambda _: None
+
+
+def act(uid, body="", action=None, reply=None, photo=None, seq=None):
+    msg = {
+        "from": {"id": uid},
+        "chat": {"id": uid, "type": "private"},
+        "message_id": 100,
+        "text": body,
+    }
+    if photo:
+        msg.update(photo=[{"file_id": photo}], caption=body)
+        msg.pop("text")
+    if reply:
+        msg["reply_to_message"] = {"message_id": reply}
+    update = {"update_id": seq or next(ids), "message": msg}
+    if action:
+        update["callback_query"] = {
+            "from": {"id": uid},
+            "data": action,
+            "id": "x",
+            "message": msg,
+        }
+    m.handle(db, update, "bot")
+    return log[-1][1]
+
+
+def click(uid, a):
+    return act(uid, action=a)
+
+
+def drain():
+    m.deliver(db)
+
+
+def num(sql):
+    return db.execute(sql).fetchone()[0]
+
+
+assert "Админ-панель" not in str(act(U, "/start"))
+assert "Нет доступа" in act(U, "/admin")["text"]
+assert "Нет доступа" in click(U, "a:on")["text"]
+assert "паузе" in click(U, "shop")["text"]
+click(U, "help")
+act(U, "<question>", photo="file-id", seq=501)
+drain()
+assert num("select count(*) from queue where uid is null") == 1
+act(A, "/start")
+drain()
+assert log[-1][0] == "sendPhoto" and log[-1][1]["chat_id"] == A
+assert "&lt;question&gt;" in log[-1][1]["caption"]
+mid = len(log)
+act(U, "<question>", photo="file-id", seq=501)
+assert num("select count(*) from replies") == 1
+act(A, "response", reply=mid)
+drain()
+assert log[-1][1]["chat_id"] == U and "response" in log[-1][1]["text"]
+act(U, "followup", reply=len(log))
+drain()
+assert log[-1][1]["chat_id"] == A and "followup" in log[-1][1]["text"]
+click(A, "a:reply:1")
+act(A, "second response")
+drain()
+assert log[-1][1]["chat_id"] == U
+click(A, "a:close:1")
+assert num("select status from tickets") == "closed"
+click(A, "a:on")
+assert "85948333" in str(click(U, "shop"))
+act(V, "/start ref_202")
+assert "1" in click(U, "ref")["text"]
+act(V, "/stop")
+click(A, "a:post")
+act(A, "cancel this")
+click(A, "a:cancel:1")
+click(A, "a:send:1")
+assert num("select count(*) from queue where aid=1") == 0
+click(A, "a:post")
+assert "Получателей: <b>1" in act(A, "News")["text"]
+click(V, "a:send:2")
+assert num("select count(*) from queue where aid=2") == 0
+click(A, "a:send:2")
+click(A, "a:send:2")
+drain()
+assert num("select count(*) from queue where aid=2 and status='sent'") == 1
+assert log[-1][1]["chat_id"] == U
+assert "принято: 1" in click(A, "a:stats")["text"]
+assert "AI tools" in click(U, "en")["text"]
+assert "No" not in click(U, "profile")["text"]
+print(
+    "PASS: access, support, photos, delayed admin start, replies, deduplication, pause, referrals, broadcasts, languages"
+)

@@ -1,10 +1,14 @@
-# AI Store
+# Falling Soul Shop — ветка разработки
 
-Python 3.11+, Telegram Bot API, long polling, SQLite.
+Python 3.11+, requests, SQLite. Дизайн на нативных inline-кнопках Telegram без эмодзи. Форма кнопок зависит от клиента.
 
-Bothost: main branch, main.py, python main.py. Install requirements.txt.
-Use BOT_TOKEN in the hosting panel. Never commit tokens. Use one process and no webhook.
-Optional STORE_NAME (default Falling Soul Shop), DB_PATH (default store.sqlite3). Use a persistent volume for DB_PATH.
-Commands: /start, /shop, /profile, /help. To test offline run python test_store.py.
+## После будущего релиза
 
-Offers link to FunPay. Update PRODUCTS in main.py when listings change. No in-bot payments or automatic delivery.\n
+1. Один процесс polling. BOT_TOKEN только в настройках хоста. SQLite в DB_PATH или DATA_DIR/store.sqlite3. Перед обновлением сделайте копию БД. Не запускайте две копии с одним токеном.
+2. Владелец пишет /start в личном чате с ботом. Его числовой ID сверяется с OWNER_HASH. Это скрывает номер из исходников, но не делает его секретом. Telegram-аккаунт владельца должен иметь доступ к боту.
+3. /admin открывает обращения, объявления, отчёты и управление доступностью. Каталог по умолчанию закрыт. Пауза не отзывает ранее отправленные внешние ссылки.
+4. /help → вопрос или одно фото с подписью. Администратор получает сообщение в личку. До первого /start владельца сообщения ждут в очереди. Нажмите «Ответить» и напишите текст либо используйте стандартную функцию ответа на уведомление. /cancel отменяет текущий ввод. В карточке показываются последние шесть фрагментов переписки. Фото приходит в исходном уведомлении.
+5. Объявление → текст → предпросмотр → подтверждение. Получатели фиксируются при предпросмотре. Владелец и отписавшиеся исключены. /stop отключает объявления. Включение через профиль. Очередь хранится в SQLite. Статус «принято» означает ответ Telegram, а не прочтение. Неоднозначные отправки не повторяются автоматически. Для рассылки используется последнее объявление на предпросмотре.
+
+Проверка без сети: python test_store.py. Тест использует временную базу в памяти.
+Документация кнопок: https://core.telegram.org/bots/api#inlinekeyboardbutton

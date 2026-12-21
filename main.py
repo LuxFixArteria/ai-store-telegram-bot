@@ -1,97 +1,548 @@
-"""Small Telegram storefront. All payments and delivery take place on FunPay."""
-import os, json, time, sqlite3, logging, html
+"""Falling Soul Shop • private chat only, no in-bot payments."""
+
+import hashlib
+import html
+import logging
+import os
+import re
+import sqlite3
+import time
 import requests
 
-SHOP = "https://funpay.com/users/12088170/"
 BRAND = html.escape(os.getenv("STORE_NAME", "Falling Soul Shop")[:60])
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TOKEN")
 DB = os.getenv("DB_PATH") or os.path.join(os.getenv("DATA_DIR") or ".", "store.sqlite3")
 http = requests.Session()
+OWNER_HASH = "6f262f25493e434013e14261c416e18871c1e05c328ade7e6c97f71385b44fd3"
+PRODUCTS = {
+    "plus": ("ChatGPT Plus", "85948333"),
+    "bundle": ("ChatGPT Plus + Codex", "85948340"),
+    "activation": ("Активация Codex", None),
+}
+
+
+def admin(uid):
+    return hashlib.sha256(str(uid).encode()).hexdigest() == OWNER_HASH
 
 
 def connect(path):
     db = sqlite3.connect(path)
-    db.execute("""CREATE TABLE IF NOT EXISTS users(
-        uid INTEGER PRIMARY KEY, lang TEXT DEFAULT 'ru',
-        currency TEXT DEFAULT 'RUB', parent INTEGER, joined TEXT DEFAULT CURRENT_DATE)""")
-    db.execute("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, offset INTEGER)")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS users(uid INTEGER PRIMARY KEY, lang TEXT DEFAULT 'ru',
+        currency TEXT DEFAULT 'RUB', parent INTEGER, joined TEXT DEFAULT CURRENT_DATE);
+    CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, offset INTEGER);
+    CREATE TABLE IF NOT EXISTS prefs(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS draft(uid INTEGER PRIMARY KEY, action TEXT, expires INTEGER);
+    CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY, uid INTEGER, status TEXT, updated INTEGER);
+    CREATE TABLE IF NOT EXISTS replies(id INTEGER PRIMARY KEY, tid INTEGER, sender INTEGER,
+        body TEXT, photo TEXT, created INTEGER);
+    CREATE TABLE IF NOT EXISTS announcements(id INTEGER PRIMARY KEY, body TEXT, status TEXT);
+    CREATE TABLE IF NOT EXISTS audience(aid INTEGER, uid INTEGER, PRIMARY KEY(aid,uid));
+    CREATE TABLE IF NOT EXISTS muted(uid INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY, uid INTEGER, body TEXT, photo TEXT,
+        tid INTEGER, aid INTEGER, status TEXT DEFAULT 'queued', retry INTEGER DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS waiting ON queue(status,retry);
+    CREATE TABLE IF NOT EXISTS links(mid INTEGER PRIMARY KEY, tid INTEGER);
+    CREATE TABLE IF NOT EXISTS customer_links(uid INTEGER,mid INTEGER,PRIMARY KEY(uid,mid));
+    CREATE TABLE IF NOT EXISTS processed(id INTEGER PRIMARY KEY);
+    UPDATE queue SET status='unknown' WHERE status='sending';
+    """)
     return db
 
 
-def register(db, uid, text):
-    ref = text.partition(" ")[2].removeprefix("ref_")
-    parent = int(ref) if ref.isascii() and ref.isdigit() and len(ref)<18 else None
-    if parent == uid or not db.execute("SELECT 1 FROM users WHERE uid=?", (parent,)).fetchone():
-        parent = None
-    with db:
-        db.execute("INSERT OR IGNORE INTO users(uid,parent) VALUES(?,?)",(uid,parent))
+def pref(db, k, default=""):
+    r = db.execute("SELECT v FROM prefs WHERE k=?", (k,)).fetchone()
+    return r[0] if r else default
 
 
-def button(text, target, green=False):
+def put(db, k, v):
+    db.execute("REPLACE INTO prefs VALUES(?,?)", (k, v))
+
+
+def owner(db):
+    value = int(pref(db, "owner", "0"))
+    return value if admin(value) else None
+
+
+def button(text, target, style=None):
     key = "url" if target.startswith("https://") else "callback_data"
-    result = {"text":text,key:target}
-    if green:
-        result["style"]="success"
-    return result
+    b = {"text": text, key: target}
+    if style:
+        b["style"] = style
+    return b
 
 
-def page(db,uid,action,bot):
-    with db:
-        if action in ("ru","en"):
-            db.execute("UPDATE users SET lang=? WHERE uid=?", (action,uid))
-            action="home"
-        if action in ("RUB","USDT"):
-            db.execute("UPDATE users SET currency=? WHERE uid=?", (action,uid))
-            action="home"
-    lang,cur,joined=db.execute("SELECT lang,currency,joined FROM users WHERE uid=?",(uid,)).fetchone()
-    def tr(ru,en):
-        return ru if lang=="ru" else en
-    balance="0.00 ₽" if cur=="RUB" else "0.00 USDT"
-    b=button
-    back=[b(tr("‹ Главное меню","‹ Main menu"),"home")]
-    shop=[b(tr("◫  Открыть магазин","◫  Open store"),"shop",True)]
-    account=tr("Баланс","Balance")
-    if action=="home":
-        intro=tr("Нейросети, подписки и цифровые товары.","AI tools, subscriptions and digital products.")
-        return (f"<b>{BRAND}</b>\n{intro}\n{account}: <b>{balance}</b>",[
-            shop,
-            [b(tr("↗  Профиль","↗  Profile"),"profile"),b(tr("◌  Помощь","◌  Help"),"help")],
-            [b("▣  "+account,"balance"),b(tr("⚙  Язык","⚙  Language"),"lang")],
-            [b("₽ / USDT","currency")],
-            [b(tr("Реферальная программа","Referral program"),"ref")],
-            [b(tr("⇩  Политика конфиденциальности","⇩  Privacy policy"),"privacy")],
-            [b(tr("⇩  Пользовательское соглашение","⇩  Terms of use"),"terms")]])
-    if action=="shop":
-        note=tr("Выберите предложение. Актуальные цены и наличие указаны на FunPay.",
-                "Select an offer. Check current prices and availability on FunPay.")
-        keys=[[b(item[0 if lang=="ru" else 1],item[2] or "item:"+sku)]
-              for sku,item in PRODUCTS.items()]
-        return f"<b>{BRAND}  /  {tr('Каталог','Catalog')}</b>\n\n{note}",keys+[[b(tr("Все предложения на FunPay","All FunPay offers"),SHOP,True)],back]
-    if action.startswith(("item:","stars:")) and action.split(":",1)[1] in PRODUCTS:
-        ru,en,url=PRODUCTS[action.split(":",1)[1]]
-        note=tr("Цена и условия на странице предложения.","Check the offer for pricing and terms.") if url else tr("Отдельного предложения пока нет. Уточните наличие и цену у продавца на FunPay.","No separate offer yet. Ask the seller for availability and price on FunPay.")
-        label=tr("Открыть на FunPay","View on FunPay") if url else tr("Уточнить у продавца","Ask the seller")
-        return f"<b>{tr(ru,en)}</b>\n\n{note}",[[b(label,url or SHOP,True)],[b(tr("‹ Каталог","‹ Catalog"),"shop")],back]
-    if action=="lang":
-        return "<b>Язык / Language</b>",[[b("Русский","ru"),b("English","en")],back]
-    if action=="currency":
-        return tr("Валюта отображения баланса","Balance display currency"),[[b("₽","RUB"),b("USDT","USDT")],back]
-    if action=="profile":
-        return f"<b>{tr('Профиль','Profile')}</b>\n\nID: <code>{uid}</code>\n{account}: {balance}\n{tr('В магазине с','Joined')}: {joined}",[shop,back]
-    if action=="ref":
-        n=db.execute("SELECT COUNT(*) FROM users WHERE parent=?",(uid,)).fetchone()[0]
-        link=f"https://t.me/{bot}?start=ref_{uid}"
-        return tr(f"<b>Приглашено друзей: {n}</b>\n\nПоделитесь ссылкой. Учитывается первый запуск нового пользователя. Денежных бонусов пока нет.",
-                  f"<b>Friends invited: {n}</b>\n\nShare your link. Only new users count. No cash rewards yet.")+f"\n\n{link}",[back]
-    texts={
-        "balance":f"<b>{account}: {balance}</b>\n\n"+tr("Бот не принимает платежи. Баланс FunPay здесь не отображается.","No in-bot payments. Your FunPay balance is separate."),
-        "help":tr("Выберите товар в каталоге. Кнопки предложений открывают FunPay. Никому не сообщайте пароль или код входа.",
-                  "Select a product. Offer buttons open FunPay. Never share passwords or login codes."),
-        "privacy":tr("Бот хранит Telegram ID, дату регистрации, язык, валюту и связь с пригласившим для работы профиля и подсчёта приглашений. Данные хранятся до удаления. Запросить удаление можно у продавца на FunPay. История сообщений и платёжные данные в базе бота не сохраняются.",
-                     "The bot stores Telegram ID, join date, language, currency and referrer for profiles and invite counts until deletion. Contact the seller on FunPay to request deletion. No chat history or payment details are stored in the bot database."),
-        "terms":tr("Бот показывает каталог. Условия, цена и сроки выдачи указаны в предложении продавца. Перед оплатой проверьте описание и наличие. Оформление заказов в боте пока отключено.",
-                   "The bot lists products. Check offer details, availability, delivery time and price before purchase. Checkout is currently disabled.")}
-    return texts.get(action,texts["help"]),[[b(tr("Связаться с продавцом","Contact seller"),SHOP)],back]
+def row(text, target, style=None):
+    return [button(text, target, style)]
+
+
+def screen(title, note, *rows):
+    return f"<b>{BRAND}</b>  /  {html.escape(title)}\n\n{note}", list(rows)
+
+
+def waiting(db, uid, action):
+    db.execute(
+        "REPLACE INTO draft VALUES(?,?,?)", (uid, action, int(time.time()) + 1800)
+    )
+
+
+def enqueue(db, uid, body, tid=None, photo=None, aid=None):
+    db.execute(
+        "INSERT INTO queue(uid,body,photo,tid,aid) VALUES(?,?,?,?,?)",
+        (uid, body, photo, tid, aid),
+    )
+
+
+def card(tid):
+    return [
+        [
+            button("Ответить", "a:reply:" + str(tid), "primary"),
+            button("Открыть №" + str(tid), "a:view:" + str(tid)),
+        ]
+    ]
+
+
+def accepted(db, uid, action, msg, bot):
+    text = msg.get("text", "")
+    raw = text if action is None else ""
+    if admin(uid):
+        put(db, "owner", str(uid))
+    ref = re.fullmatch(r"/start ref_([0-9]{1,17})", raw)
+    parent = int(ref[1]) if ref else None
+    if (
+        parent == uid
+        or not db.execute("SELECT 1 FROM users WHERE uid=?", (parent,)).fetchone()
+    ):
+        parent = None
+    db.execute("INSERT OR IGNORE INTO users(uid,parent) VALUES(?,?)", (uid, parent))
+    user = db.execute("SELECT * FROM users WHERE uid=?", (uid,)).fetchone()
+
+    def tr(ru, en):
+        return ru if user["lang"] == "ru" else en
+
+    home = row(tr("Главное меню", "Home"), "home")
+    cancel = row(tr("Отмена", "Cancel"), "home")
+    panel = row("Админ-панель", "a:panel")
+    helpbtn = row(tr("Написать в поддержку", "Contact support"), "help", "primary")
+    active = pref(db, "open") == "yes"
+    draft = db.execute(
+        "SELECT action FROM draft WHERE uid=? AND expires>?", (uid, int(time.time()))
+    ).fetchone()
+    db.execute("DELETE FROM draft WHERE uid=?", (uid,))
+    typing = False
+    if action is None:
+        reply = msg.get("reply_to_message", {}).get("message_id")
+        link = (
+            db.execute("SELECT tid FROM links WHERE mid=?", (reply,)).fetchone()
+            if admin(uid)
+            else None
+        )
+        if raw.startswith("/"):
+            action = {
+                "/admin": "a:panel",
+                "/support": "help",
+                "/help": "help",
+                "/shop": "shop",
+                "/profile": "profile",
+                "/stop": "mute",
+            }.get(raw.split()[0], "home")
+        elif (
+            not admin(uid)
+            and reply
+            and db.execute(
+                "SELECT 1 FROM customer_links WHERE uid=? AND mid=?", (uid, reply)
+            ).fetchone()
+        ):
+            action = "help"
+            typing = True
+        elif link or draft:
+            action = "a:reply:" + str(link[0]) if link else draft[0]
+            typing = True
+        else:
+            action = "home"
+    if action.startswith("a:") and not admin(uid):
+        return screen("403", tr("Нет доступа.", "Access denied."), home)
+    if action in ("ru", "en", "RUB", "USDT"):
+        field = "lang" if action in ("ru", "en") else "currency"
+        db.execute(f"UPDATE users SET {field}=? WHERE uid=?", (action, uid))
+        action = "home"
+    if action in ("mute", "unmute"):
+        db.execute(
+            "INSERT OR IGNORE INTO muted VALUES(?)"
+            if action == "mute"
+            else "DELETE FROM muted WHERE uid=?",
+            (uid,),
+        )
+        action = "profile"
+    if action == "profile":
+        muted = db.execute("SELECT 1 FROM muted WHERE uid=?", (uid,)).fetchone()
+        switch = (
+            row(tr("Включить объявления", "Enable announcements"), "unmute")
+            if muted
+            else row(tr("Отключить объявления", "Mute announcements"), "mute")
+        )
+        return screen(
+            tr("Профиль", "Profile"),
+            f"ID   <code>{uid}</code>\n{tr('С нами с', 'Joined')}   {user['joined']}\n{tr('Валюта', 'Currency')}   {user['currency']}",
+            [button("Русский", "ru"), button("English", "en")],
+            [button("₽", "RUB"), button("USDT", "USDT")],
+            switch,
+            home,
+        )
+    if action == "ref":
+        count = db.execute(
+            "SELECT count(*) FROM users WHERE parent=?", (uid,)
+        ).fetchone()[0]
+        return screen(
+            tr("Приглашения", "Invites"),
+            tr("Друзей по вашей ссылке", "Friends invited")
+            + f"   <b>{count}</b>\n\nhttps://t.me/{bot}?start=ref_{uid}",
+            home,
+        )
+    if action in ("help", "support"):
+        if admin(uid):
+            return admin_page(db, uid, "a:panel", {}, False)
+        if not typing:
+            waiting(db, uid, "help")
+            return screen(
+                tr("Поддержка", "Support"),
+                tr(
+                    "Опишите вопрос одним сообщением. Можно приложить фото с подписью. Бот передаст обращение администратору. Не отправляйте пароли и коды входа.",
+                    "Send a question or a photo with a caption. It will go to the administrator. Never send passwords or login codes.",
+                ),
+                cancel,
+            )
+        body = msg.get("text", msg.get("caption", "")).strip()
+        photo = msg.get("photo", [{}])[-1].get("file_id")
+        if not (body or photo) or len(body) > (800 if photo else 3500):
+            waiting(db, uid, "help")
+            return screen(
+                tr("Поддержка", "Support"),
+                tr(
+                    "Нужен текст до 3500 знаков или фото с подписью до 800 знаков.",
+                    "Send text up to 3500 characters or a photo with a caption up to 800.",
+                ),
+                cancel,
+            )
+        now = int(time.time())
+        t = db.execute(
+            "SELECT id FROM tickets WHERE uid=? AND status!='closed' ORDER BY id DESC LIMIT 1",
+            (uid,),
+        ).fetchone()
+        tid = (
+            t[0]
+            if t
+            else db.execute(
+                "INSERT INTO tickets(uid,status,updated) VALUES(?,'open',?)", (uid, now)
+            ).lastrowid
+        )
+        db.execute("UPDATE tickets SET status='open',updated=? WHERE id=?", (now, tid))
+        db.execute(
+            "INSERT INTO replies(tid,sender,body,photo,created) VALUES(?,?,?,?,?)",
+            (tid, uid, body, photo, now),
+        )
+        enqueue(
+            db,
+            owner(db),
+            f"<b>Поддержка  /  №{tid}</b>\nID   <code>{uid}</code>\n\n"
+            + html.escape(body),
+            tid,
+            photo,
+        )
+        return screen(
+            tr("Обращение", "Ticket") + f" №{tid}",
+            tr(
+                "Вопрос принят. Ответ придёт в этот чат.",
+                "Received. The reply will appear here.",
+            ),
+            helpbtn,
+            home,
+        )
+    if action.startswith("a:"):
+        return admin_page(db, uid, action, msg, typing)
+    if action == "shop" or action.startswith(("item:", "stars:")):
+        if not active:
+            return screen(
+                tr("Каталог", "Catalog"),
+                tr(
+                    "Приём заказов на паузе. По действующему заказу напишите в поддержку.",
+                    "Orders are paused. Contact support about an existing order.",
+                ),
+                helpbtn,
+                home,
+            )
+        keys = [
+            row(
+                name
+                + ("  ·  " + tr("предзаказ", "pre-order") if k == "bundle" else ""),
+                "https://funpay.com/lots/offer?id=" + offer,
+            )
+            for k, (name, offer) in PRODUCTS.items()
+            if offer
+        ]
+        return screen(
+            tr("Каталог", "Catalog"),
+            tr(
+                "Цена и наличие указаны в предложении на FunPay.",
+                "See FunPay for price and availability.",
+            ),
+            *keys,
+            row(tr("Активация Codex · уточнить", "Ask about Codex activation"), "help"),
+            home,
+        )
+    if action in ("privacy", "terms", "info"):
+        return screen(
+            tr("Информация", "Information"),
+            tr(
+                "Бот хранит ID, настройки, дату регистрации, приглашения и историю обращений, включая ссылки на фото в Telegram. Обращения видит администратор. Для удаления данных напишите в поддержку. Оплата в боте отключена. Условия и сроки указаны на странице предложения.",
+                "We store ID, preferences, join date, referrals and tickets including Telegram photo references. The administrator sees tickets. Contact support to request deletion. No in-bot payments. See each offer for terms.",
+            ),
+            helpbtn,
+            home,
+        )
+    if action == "balance":
+        return screen(
+            tr("Баланс", "Balance"),
+            tr("Платежи в боте отключены.", "Payments are disabled."),
+            home,
+        )
+    if action in ("lang", "currency"):
+        return screen(
+            tr("Настройки", "Settings"),
+            tr("Выберите язык или валюту.", "Select language or currency."),
+            [button("Русский", "ru"), button("English", "en")],
+            [button("₽", "RUB"), button("USDT", "USDT")],
+            home,
+        )
+    ru = db.execute("SELECT lang FROM users WHERE uid=?", (uid,)).fetchone()[0] == "ru"
+
+    def t(r, e):
+        return r if ru else e
+
+    status = (
+        t("Каталог открыт", "Catalog open")
+        if active
+        else t("Заказы на паузе", "Orders paused")
+    )
+    keys = [
+        row(t("Открыть магазин", "Open store"), "shop", "success"),
+        [
+            button(t("Профиль", "Profile"), "profile"),
+            button(t("Поддержка", "Support"), "help", "primary"),
+        ],
+        [
+            button(t("Приглашения", "Invites"), "ref"),
+            button(t("Настройки", "Settings"), "lang"),
+        ],
+        row(t("Условия и конфиденциальность", "Terms and privacy"), "info"),
+    ]
+    if admin(uid):
+        keys.append(panel)
+    return (
+        f"<b>{BRAND}</b>\n{t('Нейросети и подписки', 'AI tools and subscriptions')}\n\n<b>{status}</b>",
+        keys,
+    )
+
+
+def admin_page(db, uid, action, msg, typing):
+    if not admin(uid):
+        raise PermissionError
+    panel = row("Админ-панель", "a:panel")
+    home = row("Главное меню", "home")
+    cancel = row("Отмена", "a:panel", "danger")
+    inbox = row("Все обращения", "a:list:0")
+    count = lambda sql, *params: db.execute(sql, params).fetchone()[0]
+    if action == "a:panel":
+        active = pref(db, "open") == "yes"
+        stats = (
+            f"Пользователи   <b>{count('SELECT count(*) FROM users')}</b>\n"
+            f"Ждут ответа   <b>{count('SELECT count(*) FROM tickets WHERE status=?', 'open')}</b>\n"
+            f"В очереди   <b>{count('SELECT count(*) FROM queue WHERE status=?', 'queued')}</b>"
+        )
+        return screen(
+            "Управление",
+            stats,
+            row("Входящие", "a:list:0", "primary"),
+            [button("Объявление", "a:post"), button("Отчёты", "a:stats")],
+            row(
+                "Приостановить заказы" if active else "Открыть каталог",
+                "a:pause" if active else "a:enable",
+                "danger" if active else "success",
+            ),
+            home,
+        )
+    if action in ("a:pause", "a:enable"):
+        enable = action == "a:enable"
+        return screen(
+            "Статус магазина",
+            "Изменить доступ к каталогу для всех?",
+            row(
+                "Открыть каталог" if enable else "Поставить на паузу",
+                "a:on" if enable else "a:off",
+                "primary",
+            ),
+            cancel,
+        )
+    if action in ("a:on", "a:off"):
+        put(db, "open", "yes" if action == "a:on" else "no")
+        return admin_page(db, uid, "a:panel", {}, False)
+    if action == "a:stats":
+        stats = []
+        for (aid,) in db.execute(
+            "SELECT id FROM announcements WHERE status='sent' ORDER BY id DESC LIMIT 5"
+        ):
+            totals = dict(
+                db.execute(
+                    "SELECT status,count(*) FROM queue WHERE aid=? GROUP BY status",
+                    (aid,),
+                )
+            )
+            stats.append(
+                f"№{aid}   принято: {totals.get('sent', 0)}   в очереди: {totals.get('queued', 0)}   ошибки: {totals.get('failed', 0)}   неизвестно: {totals.get('unknown', 0)}   пропуск: {totals.get('skip', 0)}"
+            )
+        return screen("Отчёты", "\n".join(stats) or "Объявлений пока нет.", panel)
+    if action == "a:post":
+        if not typing:
+            waiting(db, uid, action)
+            return screen(
+                "Объявление",
+                "Отправьте текст до 3500 знаков. Сначала вы увидите предпросмотр.",
+                cancel,
+            )
+        body = msg.get("text", "").strip()
+        if not 1 <= len(body) <= 3500:
+            waiting(db, uid, action)
+            return screen("Объявление", "Нужен текст от 1 до 3500 знаков.", cancel)
+        db.execute("UPDATE announcements SET status='cancel' WHERE status='preview'")
+        aid = db.execute(
+            "INSERT INTO announcements(body,status) VALUES(?,'preview')", (body,)
+        ).lastrowid
+        db.execute(
+            "INSERT INTO audience SELECT ?,uid FROM users WHERE uid!=? AND uid NOT IN (SELECT uid FROM muted)",
+            (aid, uid),
+        )
+        n = count("SELECT count(*) FROM audience WHERE aid=?", aid)
+        return screen(
+            "Предпросмотр",
+            html.escape(body) + f"\n\nПолучателей: <b>{n}</b>",
+            row("Отправить всем · " + str(n), f"a:send:{aid}", "success"),
+            row("Отмена", f"a:cancel:{aid}", "danger"),
+        )
+    m = re.fullmatch(r"a:(send|cancel|list|view|reply|close):(\d{1,15})", action)
+    if not m:
+        return screen("Управление", "Действие недоступно.", panel)
+    verb, num = m[1], int(m[2])
+    if verb in ("send", "cancel"):
+        status = "sent" if verb == "send" else "cancel"
+        if not db.execute(
+            "UPDATE announcements SET status=? WHERE id=? AND status='preview'",
+            (status, num),
+        ).rowcount:
+            return screen("Объявление", "Этот черновик уже обработан.", panel)
+        if verb == "cancel":
+            return screen("Объявление", "Рассылка отменена.", panel)
+        body = db.execute(
+            "SELECT body FROM announcements WHERE id=?", (num,)
+        ).fetchone()[0]
+        db.execute(
+            """INSERT INTO queue(uid,body,aid) SELECT uid,?,aid FROM audience
+                      WHERE aid=? AND uid NOT IN (SELECT uid FROM muted)""",
+            (f"<b>{BRAND}</b>\n\n" + html.escape(body), num),
+        )
+        return screen(
+            "Объявление",
+            f"Рассылка №{num} поставлена в очередь.",
+            row("Отчёты", "a:stats"),
+            panel,
+        )
+    if verb == "list":
+        results = db.execute(
+            """SELECT * FROM tickets ORDER BY CASE status WHEN 'open' THEN 0
+            WHEN 'answered' THEN 1 ELSE 2 END,updated DESC,id DESC LIMIT 7 OFFSET ?""",
+            (num,),
+        ).fetchall()
+        names = {"open": "Ждёт ответа", "answered": "Отвечено", "closed": "Закрыто"}
+        keys = [
+            row(
+                f"№{t['id']}  ·  {names[t['status']]}  ·  {t['uid']}",
+                f"a:view:{t['id']}",
+            )
+            for t in results[:6]
+        ]
+        nav = []
+        if num:
+            nav.append(button("Назад", f"a:list:{max(0, num - 6)}"))
+        if len(results) > 6:
+            nav.append(button("Далее", f"a:list:{num + 6}"))
+        if nav:
+            keys.append(nav)
+        return screen(
+            "Поддержка",
+            "Сначала показаны обращения без ответа."
+            if results
+            else "Пока нет обращений.",
+            *keys,
+            panel,
+        )
+    t = db.execute("SELECT * FROM tickets WHERE id=?", (num,)).fetchone()
+    if not t:
+        return screen("Поддержка", "Обращение не найдено.", panel)
+    title = f"Обращение №{num}"
+    if verb == "view":
+        lines = []
+        for r in db.execute(
+            "SELECT * FROM replies WHERE tid=? ORDER BY id DESC LIMIT 6", (num,)
+        ):
+            who = "Вы" if r["sender"] == uid else "Клиент"
+            lines.append(
+                f"<b>{who}</b>  "
+                + ("[фото] " if r["photo"] else "")
+                + html.escape(r["body"][:480])
+            )
+        actions = (
+            []
+            if t["status"] == "closed"
+            else [
+                [
+                    button("Ответить", f"a:reply:{num}", "primary"),
+                    button("Закрыть", f"a:close:{num}", "danger"),
+                ]
+            ]
+        )
+        return screen(
+            title,
+            f"ID   <code>{t['uid']}</code>\n\n" + "\n\n".join(reversed(lines)),
+            *actions,
+            inbox,
+            panel,
+        )
+    if t["status"] == "closed":
+        return screen(title, "Уже закрыто.", inbox)
+    if verb == "close":
+        db.execute(
+            "UPDATE tickets SET status='closed',updated=? WHERE id=?",
+            (int(time.time()), num),
+        )
+        return screen(title, "Обращение закрыто.", inbox, panel)
+    body = msg.get("text", "").strip() if typing else ""
+    if not 1 <= len(body) <= 3500:
+        waiting(db, uid, action)
+        return screen(
+            title,
+            f"Напишите ответ для ID {t['uid']} одним текстом до 3500 знаков.",
+            cancel,
+        )
+    now = int(time.time())
+    db.execute(
+        "INSERT INTO replies(tid,sender,body,created) VALUES(?,?,?,?)",
+        (num, uid, body, now),
+    )
+    db.execute("UPDATE tickets SET status='answered',updated=? WHERE id=?", (now, num))
+    lang = db.execute("SELECT lang FROM users WHERE uid=?", (t["uid"],)).fetchone()[0]
+    header = "Ответ поддержки" if lang == "ru" else "Support reply"
+    enqueue(db, t["uid"], f"<b>{header}  /  №{num}</b>\n\n" + html.escape(body), num)
+    return screen(title, "Ответ в очереди на отправку.", inbox, panel)
 
 
 class APIError(Exception):
@@ -99,81 +550,183 @@ class APIError(Exception):
 
 
 def call(method, **params):
-    response=http.post("https://api.telegram.org/bot"+TOKEN+"/"+method,json=params,timeout=(8,45))
-    data=response.json()
+    response = http.post(
+        "https://api.telegram.org/bot" + TOKEN + "/" + method,
+        json=params,
+        timeout=(8, 45),
+    )
+    data = response.json()
     if not data.get("ok"):
-        if "message is not modified" in data.get("description",""):
+        if "message is not modified" in data.get("description", ""):
             return None
-        if data.get("error_code")==429:
-            time.sleep(data.get("parameters",{}).get("retry_after",5))
+        if data.get("error_code") == 429:
+            time.sleep(data.get("parameters", {}).get("retry_after", 5))
         raise APIError(data.get("error_code"))
     return data["result"]
 
 
-PRODUCTS={
-    "plus":("ChatGPT Plus","ChatGPT Plus","https://funpay.com/lots/offer?id=85948333"),
-    "bundle":("ChatGPT Plus + Codex · предзаказ","ChatGPT Plus + Codex · pre-order","https://funpay.com/lots/offer?id=85948340"),
-    "activation":("Активация Codex · уточнить","Codex activation · inquire",None),
-}
+def deliver(db, limit=12):
+    recipient = owner(db)
+    with db:
+        if recipient:
+            db.execute(
+                "UPDATE queue SET uid=? WHERE uid IS NULL AND tid IS NOT NULL",
+                (recipient,),
+            )
+    for r in db.execute(
+        "SELECT * FROM queue WHERE status='queued' AND uid IS NOT NULL AND retry<=? ORDER BY aid IS NOT NULL,id LIMIT ?",
+        (int(time.time()), limit),
+    ).fetchall():
+        with db:
+            if not db.execute(
+                "UPDATE queue SET status='sending' WHERE id=? AND status='queued'",
+                (r["id"],),
+            ).rowcount:
+                continue
+        uid = r["uid"]
+        status = "sent"
+        result = None
+        if (
+            r["aid"]
+            and db.execute("SELECT 1 FROM muted WHERE uid=?", (uid,)).fetchone()
+        ):
+            status = "skip"
+        else:
+            args = dict(chat_id=uid, parse_mode="HTML")
+            if r["tid"]:
+                keys = (
+                    card(r["tid"])
+                    if admin(uid)
+                    else [row("Поддержка / Support", "help", "primary")]
+                )
+                args["reply_markup"] = {"inline_keyboard": keys}
+            try:
+                if r["photo"]:
+                    result = call(
+                        "sendPhoto", photo=r["photo"], caption=r["body"], **args
+                    )
+                else:
+                    result = call(
+                        "sendMessage",
+                        text=r["body"],
+                        link_preview_options={"is_disabled": True},
+                        **args,
+                    )
+            except APIError as exc:
+                status = "queued" if exc.args[0] == 429 else "failed"
+            except (requests.RequestException, ValueError):
+                status = "unknown"
+        with db:
+            db.execute(
+                "UPDATE queue SET status=?,retry=? WHERE id=?",
+                (status, int(time.time()) + 5, r["id"]),
+            )
+            if result and r["tid"] and admin(uid):
+                db.execute(
+                    "REPLACE INTO links VALUES(?,?)", (result["message_id"], r["tid"])
+                )
+            if result and r["tid"] and not admin(uid):
+                db.execute(
+                    "INSERT OR IGNORE INTO customer_links VALUES(?,?)",
+                    (uid, result["message_id"]),
+                )
+            if (
+                status in ("failed", "unknown")
+                and r["tid"]
+                and recipient
+                and uid != recipient
+            ):
+                db.execute(
+                    "UPDATE tickets SET status='open' WHERE id=? AND status='answered'",
+                    (r["tid"],),
+                )
+                enqueue(
+                    db,
+                    recipient,
+                    f"№{r['tid']} · Доставка ответа не подтверждена. Проверьте перед повтором.",
+                )
+        time.sleep(0.06)
 
 
-def handle(db,update,bot):
-    if "pre_checkout_query" in update:
-        call("answerPreCheckoutQuery",pre_checkout_query_id=update["pre_checkout_query"]["id"],
-             ok=False,error_message="Оплата временно недоступна / Payments unavailable")
+def handle(db, u, bot):
+    if "pre_checkout_query" in u:
+        call(
+            "answerPreCheckoutQuery",
+            pre_checkout_query_id=u["pre_checkout_query"]["id"],
+            ok=False,
+            error_message="Оплата отключена",
+        )
         return
-    cb=update.get("callback_query",{})
-    msg=cb.get("message") or update.get("message",{})
-    uid=(cb or msg).get("from",{}).get("id")
-    chat=msg.get("chat",{})
-    if not uid or chat.get("type")!="private" or uid!=chat.get("id"):
+    cb = u.get("callback_query", {})
+    msg = cb.get("message") or u.get("message", {})
+    uid = (cb or msg).get("from", {}).get("id")
+    chat = msg.get("chat", {})
+    if not uid or chat.get("type") != "private" or uid != chat.get("id"):
         return
     if cb:
         try:
-            call("answerCallbackQuery",callback_query_id=cb["id"])
-        except APIError:
+            call("answerCallbackQuery", callback_query_id=cb["id"])
+        except (APIError, requests.RequestException):
             pass
-    text=msg.get("text","")
-    register(db,uid,text if not cb and text.startswith("/start ref_") else "")
-    action=cb.get("data") or {"/shop":"shop","/help":"help","/profile":"profile"}.get(text,"home")
-    body,buttons=page(db,uid,action,bot)
-    args=dict(chat_id=uid,text=body,parse_mode="HTML",reply_markup={"inline_keyboard":buttons},
-              link_preview_options={"is_disabled":True})
-    if cb:
-        call("editMessageText",message_id=msg["message_id"],**args)
+    with db:
+        if not db.execute(
+            "INSERT OR IGNORE INTO processed VALUES(?)", (u["update_id"],)
+        ).rowcount:
+            return
+        body, keys = accepted(db, uid, cb.get("data") if cb else None, msg, bot)
+    args = dict(
+        chat_id=uid,
+        text=body,
+        parse_mode="HTML",
+        reply_markup={"inline_keyboard": keys},
+        link_preview_options={"is_disabled": True},
+    )
+    if (
+        cb
+        and not msg.get("photo")
+        and not cb.get("data", "").startswith(("a:reply:", "a:view:", "help"))
+    ):
+        call("editMessageText", message_id=msg["message_id"], **args)
     else:
-        call("sendMessage",**args)
-
+        call("sendMessage", **args)
 
 
 def main():
     if not TOKEN:
-        raise SystemExit("Set BOT_TOKEN in the hosting panel")
-    db=connect(DB)
-    bot=None
-    pause=2
+        raise SystemExit("Set BOT_TOKEN")
+    db = connect(DB)
+    bot = None
+    pause = 2
     while True:
         try:
             if not bot:
-                bot=call("getMe")["username"]
-                print("Started @"+bot,flush=True)
-            row=db.execute("SELECT offset FROM state WHERE id=1").fetchone()
-            for u in call("getUpdates",offset=row[0] if row else 0,timeout=25,allowed_updates=["message","callback_query","pre_checkout_query"]):
+                bot = call("getMe")["username"]
+                print("Started @" + bot, flush=True)
+            deliver(db)
+            offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
+            busy = db.execute(
+                "SELECT 1 FROM queue WHERE status='queued' AND uid IS NOT NULL"
+            ).fetchone()
+            for u in call(
+                "getUpdates",
+                offset=offset[0] if offset else 0,
+                timeout=1 if busy else 15,
+                allowed_updates=["message", "callback_query", "pre_checkout_query"],
+            ):
                 try:
-                    handle(db,u,bot)
-                except APIError as exc:
-                    if exc.args[0] not in (400,403):
+                    handle(db, u, bot)
+                except APIError as e:
+                    if e.args[0] not in (400, 403):
                         raise
-                    logging.warning("Skipped rejected update: %s",exc.args[0])
                 with db:
-                    db.execute("REPLACE INTO state VALUES(1,?)",(u["update_id"]+1,))
-            pause=2
-        except Exception as exc:
-            logging.warning("Retry: %s",exc.args[0] if isinstance(exc,APIError) else type(exc).__name__)
+                    db.execute("REPLACE INTO state VALUES(1,?)", (u["update_id"] + 1,))
+                deliver(db, 2)
+            pause = 2
+        except Exception as e:
+            logging.warning("Retry: %s", type(e).__name__)
             time.sleep(pause)
-            pause=min(60,pause*2)
+            pause = min(60, pause * 2)
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()
-
