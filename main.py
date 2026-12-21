@@ -363,31 +363,12 @@ def accepted(db, uid, action, msg, bot):
         if action.startswith("section:") and key in GROUPS:
             return ui.title(tr("Каталог", "Catalog"), GROUPS[key]), [
                 *inventory(db, "item:", ru, key),
-                row(tr("Назад · Каталог", "Back · Catalog"), "shop"),
+                row(tr("Назад · Меню", "Back · Menu"), "home"),
             ]
-        rows = []
-        for group, name in GROUPS.items():
-            n = sum(total(db, 0, k) for k, (_, g) in PRODUCTS.items() if g == group)
-            label = (
-                (str(n) + tr(" шт.", " left")) if n else tr("нет в наличии", "sold out")
-            )
-            rows.append(
-                row(
-                    f"{name}   ·   {label}",
-                    "section:" + group,
-                    "success" if n else "danger",
-                )
-            )
-        return screen(
-            tr("Каталог", "Catalog"),
-            "" if active else tr("Заказы на паузе", "Orders paused"),
-            *rows,
-            [
-                button(tr("Все цены", "Prices"), "prices"),
-                button(tr("Обновить", "Refresh"), "shop"),
-            ],
-            home,
-        )
+        path = ui.title(tr("Каталог", "Catalog"), tr("Все товары", "All products"))
+        if not active:
+            path += " · " + tr("Заказы на паузе", "Orders paused")
+        return path, [*inventory(db, "item:", ru), home]
     page = 1 if action == "terms:2" else 0
     if page:
         action = "terms"
@@ -458,26 +439,36 @@ def accepted(db, uid, action, msg, bot):
     def t(r, e):
         return r if ru else e
 
-    keys = [
-        row(
-            t("Каталог", "Catalog") + " · " + t("Нейросети", "AI tools"),
-            "shop",
-            "primary",
-        ),
-        row(t("Профиль", "Profile"), "profile", "success"),
-        row(t("Баланс", "Balance") + " · " + money(total(db, uid)), "balance"),
-        row(t("Цены и тарифы", "Prices"), "prices"),
-        row(t("Поддержка", "Support"), "help", "success"),
-        row(t("Приглашения", "Invites"), "ref"),
-        row(t("Настройки", "Settings"), "lang"),
-        row(t("Политика конфиденциальности", "Privacy policy"), "privacy"),
-        row(t("Пользовательское соглашение", "Terms of use"), "terms"),
-    ]
+    keys = [row(t("Все товары", "All products"), "shop", "primary")]
+    for group, name in GROUPS.items():
+        stock = sum(total(db, 0, k) for k, (_, g) in PRODUCTS.items() if g == group)
+        keys.append(
+            row(
+                f"{name} · {stock} " + t("шт.", "left"),
+                "section:" + group,
+                "success" if stock else "danger",
+            )
+        )
+    keys.extend(
+        [
+            row(t("Профиль", "Profile"), "profile"),
+            row(t("Поддержка", "Support"), "help"),
+            row(t("Приглашения", "Invites"), "ref"),
+            row(t("Настройки", "Settings"), "lang"),
+            row(
+                t("История баланса", "Balance history") + " · " + money(total(db, uid)),
+                "balance",
+            ),
+            row(t("Цены и тарифы", "Prices"), "prices"),
+            row(t("Конфиденциальность", "Privacy"), "privacy"),
+            row(t("Соглашение", "Terms"), "terms"),
+        ]
+    )
     if admin(uid):
-        keys.append(row("Управление", "a:panel", "primary"))
+        keys.append(row("Админ-панель", "a:panel", "primary"))
     return (
         f"<b>{BRAND}</b> → "
-        + ui.title(t("Меню", "Menu"))
+        + ui.title(t("Нейросети и подписки", "AI tools and subscriptions"))
         + (" · Platega test" if review.REVIEW else ""),
         keys,
     )
@@ -503,18 +494,19 @@ def total(db, customer=0, sku=""):
 
 def inventory(db, prefix, ru=True, group=None):
     rows = []
+    prices = price_list(db)
     for sku, (name, category) in PRODUCTS.items():
         if group and group != category:
             continue
         n = total(db, 0, sku)
         label = str(n) + " шт." if ru else str(n) + " left"
-        if not n:
-            label = "нет" if ru else "sold out"
+
         if not ru and sku == "activation":
             name = "Codex activation"
+        amount = money(prices[sku])
         rows.append(
             row(
-                f"{name} · {review.rub(price_list(db)[sku])} · {label}",
+                f"{name} · {amount} · {label}",
                 prefix + sku,
                 "success" if n else "danger",
             )

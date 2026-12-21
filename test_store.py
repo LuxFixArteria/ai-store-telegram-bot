@@ -373,3 +373,19 @@ assert all(
     for line in args.get("reply_markup", {}).get("inline_keyboard", [])
 )
 print("PASS: one button per row, neutral back and in-place navigation")
+
+click(U, "ru")
+rows = click(U, "shop")["reply_markup"]["inline_keyboard"]
+assert [r[0]["callback_data"] for r in rows] == [
+    "item:plus",
+    "item:bundle",
+    "item:activation",
+    "home",
+]
+assert rows[0][0]["text"] == "ChatGPT Plus · 459,75 ₽ · 0 шт."
+assert "style" not in rows[-1][0]
+change("add:bundle", "2")
+rows = click(U, "shop")["reply_markup"]["inline_keyboard"]
+assert [x[0].get("style") for x in rows] == ["danger", "success", "danger", None]
+assert rows[1][0]["text"] == "ChatGPT Plus + Codex · 459,75 ₽ · 2 шт."
+print("PASS: live price and stock rows, mixed availability")
