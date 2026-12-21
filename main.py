@@ -5,7 +5,7 @@ import requests
 SHOP = "https://funpay.com/users/12088170/"
 BRAND = html.escape(os.getenv("STORE_NAME", "Falling Soul Shop")[:60])
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TOKEN")
-DB = os.getenv("DB_PATH", "store.sqlite3")
+DB = os.getenv("DB_PATH") or os.path.join(os.getenv("DATA_DIR") or ".", "store.sqlite3")
 http = requests.Session()
 
 
@@ -206,3 +206,4 @@ def main():
 
 if __name__=="__main__":
     main()
+
