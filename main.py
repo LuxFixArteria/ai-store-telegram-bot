@@ -55,6 +55,9 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,customer INTEGER,target INTEGER,sku TEXT,delta INTEGER,qid INTEGER,stamp TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE INDEX IF NOT EXISTS totals ON movements(customer,sku);
     CREATE TABLE IF NOT EXISTS stock_labels(id INTEGER PRIMARY KEY,sku TEXT NOT NULL,label TEXT NOT NULL UNIQUE,used_by INTEGER);
+    CREATE TABLE IF NOT EXISTS stock_details(unit INTEGER PRIMARY KEY,body TEXT NOT NULL);
+    CREATE UNIQUE INDEX IF NOT EXISTS order_numbers ON stock_labels(upper(label)) WHERE label GLOB '[A-Z][0-9][0-9][0-9][0-9]';
+    CREATE TEMP TABLE intake(actor INTEGER PRIMARY KEY,sku TEXT,expected INTEGER,initial INTEGER,items TEXT,expires INTEGER);
     CREATE INDEX IF NOT EXISTS available_labels ON stock_labels(sku,used_by,id);
     CREATE TABLE IF NOT EXISTS panel_notice(qid INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS staff(uid INTEGER PRIMARY KEY);
@@ -182,6 +185,9 @@ def accepted(db, uid, action, msg, bot):
             typing = True
         else:
             action = "home"
+    db.execute("DELETE FROM intake WHERE expires<=?", (time.time(),))
+    if not (typing and action == "a:m:batch"):
+        db.execute("DELETE FROM intake WHERE actor=?", (uid,))
     if action.startswith("a:") and not can_manage(db, uid):
         return screen("403", tr("Нет доступа.", "Access denied."), home)
     if can_manage(db, uid) and not action.startswith(("a:m:ok:", "a:roles:ok:")):
@@ -547,6 +553,34 @@ def ledger(db, customer=None):
     return "\n".join(lines) or "—"
 
 
+def order_numbers(db, count):
+    """Allocate distinct references inside the same transaction as the stock update."""
+    start = secrets.randbelow(260000)
+    numbers = []
+    for offset in range(260000):
+        letter, digits = divmod((start + offset) % 260000, 10000)
+        code = f"{chr(65+letter)}{digits:04d}"
+        if db.execute(
+            "SELECT 1 FROM stock_labels WHERE label IN (?,?)", (code, code.lower())
+        ).fetchone():
+            continue
+        numbers.append(code)
+        if len(numbers) == count:
+            return numbers
+    return []
+
+
+def intake_prompt(db, uid, sku, index, count, error=""):
+    waiting(db, uid, "a:m:batch")
+    prompt = "Пополните первый товар" if index == 1 else f"Пополните товар №{index}"
+    return screen(
+        PRODUCTS[sku][0],
+        error
+        + f"<b>{prompt} · {index} из {count}</b>\nОтправьте данные одного товара текстом. Можно в несколько строк. Не указывайте пароли и коды входа.",
+        row("Отмена", "a:m:item:" + sku),
+    )
+
+
 def manage(db, uid, action, msg, typing):
 
     panel = row("Назад · Управление", "a:panel")
@@ -559,43 +593,65 @@ def manage(db, uid, action, msg, typing):
         waiting(db, uid, action)
         return screen(title, body, row("Отмена", "a:panel"))
 
-    if op == "labels" and parts[-1] in ("plus", "bundle"):
-        sku = parts[-1]
-        labels = [
-            r[0]
-            for r in db.execute(
-                "SELECT label FROM stock_labels WHERE sku=? AND used_by IS NULL ORDER BY id LIMIT 50",
-                (sku,),
-            )
-        ]
+    if op == "unit" and re.fullmatch("[0-9]{1,18}", parts[-1]):
+        item = db.execute(
+            "SELECT sku,label,body FROM stock_labels JOIN stock_details ON unit=id WHERE id=? AND used_by IS NULL",
+            (int(parts[-1]),),
+        ).fetchone()
+        if not item:
+            return screen("Склад", "Запись недоступна.", back)
         return screen(
-            "Метки · " + PRODUCTS[sku][0],
-            (
-                "Первые 50 по порядку выдачи\n" + "\n".join(labels)
-                if labels
-                else "Метки пока не добавлены."
-            ),
+            "Заказ №" + item["label"],
+            html.escape(item["body"]),
+            row("Назад · Заказы", "a:m:labels:" + item["sku"]),
+        )
+    if op == "labels" and parts[1] in PRODUCTS:
+        sku = parts[1]
+        offset = (
+            int(parts[2])
+            if len(parts) == 3 and re.fullmatch("[0-9]{1,6}", parts[2])
+            else 0
+        )
+        items = db.execute(
+            "SELECT id,label FROM stock_labels JOIN stock_details ON unit=id WHERE sku=? AND used_by IS NULL ORDER BY id LIMIT 11 OFFSET ?",
+            (sku, offset),
+        ).fetchall()
+        rows = [row("Заказ №" + code, f"a:m:unit:{unit}") for unit, code in items[:10]]
+        if offset:
+            rows.append(row("Предыдущие", f"a:m:labels:{sku}:{max(0,offset-10)}"))
+        if len(items) > 10:
+            rows.append(row("Следующие", f"a:m:labels:{sku}:{offset+10}"))
+        return screen(
+            PRODUCTS[sku][0],
+            "Новые записи склада" if items else "Новых записей нет.",
+            *rows,
             row("Назад · Товар", "a:m:item:" + sku),
         )
-    if op == "batch" and typing and len(parts) == 4 and parts[1] in ("plus", "bundle"):
-        sku = parts[1]
-        before, delta = map(int, parts[2:])
-        labels = [x.strip().casefold() for x in text.splitlines() if x.strip()]
-        if len(labels) != delta or any(
-            not re.fullmatch(r"[a-zа-яё0-9_-]{1,32}", x) or x.isdigit() for x in labels
-        ):
-            return ask(
-                "Проверьте список",
-                f"Нужно {delta} меток, получено {len(labels)}. Одна на строку, например Plus-01. До 32 букв, цифр, дефисов или подчёркиваний. Без данных входа.",
+    if action == "a:m:batch" and typing:
+        batch = db.execute("SELECT * FROM intake WHERE actor=?", (uid,)).fetchone()
+        if not batch:
+            return screen("Склад", "Начните пополнение заново.", back)
+        sku = batch["sku"]
+        delta = batch["expected"]
+        before = batch["initial"]
+        items = json.loads(batch["items"])
+        if not text or len(text) > 1500:
+            return intake_prompt(
+                db,
+                uid,
+                sku,
+                len(items) + 1,
+                delta,
+                "Нужен текст от 1 до 1500 символов.\n",
             )
-        if len(set(labels)) != delta or any(
-            db.execute("SELECT 1 FROM stock_labels WHERE label=?", (x,)).fetchone()
-            for x in labels
-        ):
-            return ask(
-                "Повтор метки",
-                "Укажите уникальную метку каждого аккаунта и отправьте весь список заново.",
+        items.append(text)
+        if len(items) < delta:
+            db.execute(
+                "UPDATE intake SET items=?,expires=? WHERE actor=?",
+                (json.dumps(items, ensure_ascii=False), int(time.time()) + 1800, uid),
             )
+            return intake_prompt(db, uid, sku, len(items) + 1, delta)
+        db.execute("DELETE FROM intake WHERE actor=?", (uid,))
         token = secrets.token_hex(12)
         db.execute(
             "INSERT INTO staff_pending VALUES(?,?,?,?,?,?,?,?)",
@@ -606,13 +662,13 @@ def manage(db, uid, action, msg, typing):
                 sku,
                 delta,
                 before,
-                json.dumps(labels),
+                json.dumps(items, ensure_ascii=False),
                 int(time.time()) + 600,
             ),
         )
         return screen(
             PRODUCTS[sku][0],
-            f"Склад · {before} → {before+delta}\n\n" + "\n".join(labels),
+            f"Заполнено {delta} из {delta} · Склад {before} → {before+delta}\nНомера заказов появятся после подтверждения.",
             row("Подтвердить", "a:m:ok:" + token),
             row("Отмена", "a:m:item:" + sku),
         )
@@ -701,21 +757,19 @@ def manage(db, uid, action, msg, typing):
         after = before + delta
         if before != p["before_value"] or after < 0:
             return screen("Отменено", "Остаток изменился. Проверьте данные.", panel)
-        if sku in ("plus", "bundle") and delta > 0:
-            labels = json.loads(p["payload"] or "[]")
-            if len(labels) != delta or target:
-                return screen("Отменено", "Нужны метки аккаунтов.", back)
-            if any(
-                db.execute("SELECT 1 FROM stock_labels WHERE label=?", (x,)).fetchone()
-                for x in labels
-            ):
-                return screen(
-                    "Отменено", "Метка уже использована другим администратором.", back
-                )
-            db.executemany(
-                "INSERT INTO stock_labels(sku,label) VALUES(?,?)",
-                [(sku, x) for x in labels],
-            )
+        codes = []
+        if sku and delta > 0:
+            items = json.loads(p["payload"] or "[]")
+            if target or len(items) != delta:
+                return screen("Склад", "Неверное количество записей.", back)
+            codes = order_numbers(db, delta)
+            if not codes:
+                return screen("Склад", "Свободных номеров недостаточно.", back)
+            for code, body in zip(codes, items):
+                unit = db.execute(
+                    "INSERT INTO stock_labels(sku,label) VALUES(?,?)", (sku, code)
+                ).lastrowid
+                db.execute("INSERT INTO stock_details VALUES(?,?)", (unit, body))
         qid = None
         if target:
             ru = (
@@ -748,14 +802,20 @@ def manage(db, uid, action, msg, typing):
             "INSERT INTO movements(customer,target,sku,delta,qid) VALUES(?,?,?,?,?)",
             (customer, target, sku, delta, qid),
         ).lastrowid
-        if sku in ("plus", "bundle") and delta < 0:
+        if sku and delta < 0:
             db.execute(
                 "UPDATE stock_labels SET used_by=? WHERE id IN (SELECT id FROM stock_labels WHERE sku=? AND used_by IS NULL ORDER BY id LIMIT ?)",
                 (mid, sku, -delta),
             )
+        if sku and delta < 0 and not target:
+            db.execute(
+                "DELETE FROM stock_details WHERE unit IN (SELECT id FROM stock_labels WHERE used_by=?)",
+                (mid,),
+            )
         return screen(
             f"Операция №{mid}",
             ("Остаток   " + str(after) + " шт." if sku else "Баланс   " + money(after))
+            + ("\nНомера заказов\n" + " · ".join(codes) if codes else "")
             + ("\nСообщение в очереди. Статус доступен в журнале." if target else ""),
             row("Журнал", "a:m:log"),
             (
@@ -810,15 +870,11 @@ def manage(db, uid, action, msg, typing):
                 f"В наличии   <b>{before} шт.</b>   ·   {review.rub(price_list(db)[sku])}",
                 row("Изменить цену", "a:m:price:" + sku, "primary"),
                 [
-                    button("＋ Добавить", "a:m:add:" + sku, "success"),
+                    button("Пополнить", "a:m:add:" + sku, "success"),
                     button("− Убрать", "a:m:sub:" + sku, "danger"),
                 ],
                 row("Задать количество", "a:m:set:" + sku),
-                *(
-                    [row("Метки аккаунтов", "a:m:labels:" + sku)]
-                    if sku != "activation"
-                    else []
-                ),
+                row("Заказы на складе", "a:m:labels:" + sku),
                 back,
             )
         if op == "send":
@@ -840,6 +896,11 @@ def manage(db, uid, action, msg, typing):
         else:
             title = {"set": "Новый остаток", "add": "Добавить", "sub": "Убрать"}[op]
             if not typing or not re.fullmatch("[0-9]{1,6}", text):
+                if op == "add":
+                    return ask(
+                        "Пополнить · " + name,
+                        "Сколько товаров добавить? Введите число от 1 до 50.",
+                    )
                 return ask(
                     title,
                     f"{name} · сейчас {before} шт.\nВведите целое количество от 0 до 999999.",
@@ -849,18 +910,14 @@ def manage(db, uid, action, msg, typing):
                 if op == "set"
                 else int(text) * (1 if op == "add" else -1)
             )
-        if sku in ("plus", "bundle") and delta > 0:
+        if delta > 0:
             if delta > 50:
-                return ask(
-                    name,
-                    "За один раз можно добавить до 50 аккаунтов. Введите количество заново.",
-                )
-            waiting(db, uid, f"a:m:batch:{sku}:{before}:{delta}")
-            return screen(
-                name,
-                f"Введите {delta} уникальных меток одним сообщением, по одной на строку. Например Plus-01. Не отправляйте логины, пароли и коды входа.",
-                row("Отмена", "a:m:item:" + sku),
+                return ask(name, "До 50 товаров за раз. Введите количество заново.")
+            db.execute(
+                "INSERT OR REPLACE INTO intake VALUES(?,?,?,?,?,?)",
+                (uid, sku, delta, before, "[]", int(time.time()) + 1800),
             )
+            return intake_prompt(db, uid, sku, 1, delta)
         note = f"{name}\nСклад   {before} → <b>{before+delta} шт.</b>"
     elif op in ("credit", "debit") and target:
         title = "Начисление" if op == "credit" else "Списание"
@@ -953,6 +1010,7 @@ def roles(db, uid, action, msg, typing):
             ),
             (target,),
         )
+        db.execute("DELETE FROM intake WHERE actor=?", (target,))
         db.execute("DELETE FROM draft WHERE uid=?", (target,))
         db.execute("DELETE FROM staff_pending WHERE actor=?", (target,))
         db.execute(
@@ -1392,6 +1450,11 @@ def deliver(db, limit=12):
                 "UPDATE queue SET status=?,retry=? WHERE id=?",
                 (status, int(time.time()) + 5, r["id"]),
             )
+            if status == "sent":
+                db.execute(
+                    "DELETE FROM stock_details WHERE unit IN (SELECT s.id FROM stock_labels s JOIN movements m ON s.used_by=m.id WHERE m.qid=?)",
+                    (r["id"],),
+                )
             if notice and status != "queued" and recipient:
                 info = {
                     "sent": "Telegram принял сообщение с кнопкой.",
@@ -1683,7 +1746,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v12 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v13 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(

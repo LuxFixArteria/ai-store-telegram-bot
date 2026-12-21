@@ -93,11 +93,11 @@ def confirm(page):
 assert "0 шт." in str(click(U, "shop"))
 assert "pay:plus" in str(click(U, "item:plus"))
 click(A, "a:m:add:plus")
-assert "меток" in act(A, "2")["text"]
-assert "Нужно" in act(A, "one")["text"]
-assert "Повтор" in act(A, "one\nONE")["text"]
+assert "первый товар" in act(A, "2")["text"]
+assert "Нужен текст" in act(A, "")["text"]
+assert "2 из 2" in act(A, "one")["text"]
 assert m.total(db, 0, "plus") == 0
-key = confirm(act(A, "one\ntwo"))
+key = confirm(act(A, "two"))
 assert "Нет доступа" in click(U, key)["text"]
 click(A, key)
 click(A, key)
@@ -154,10 +154,12 @@ click(A, "a:m:find")
 assert "202" in act(A, "202")["text"]
 
 
-def change(action, text, labels=None):
+def change(action, text, entries=None):
     click(A, "a:m:" + action)
     page = act(A, text)
-    key = confirm(act(A, labels) if labels else page)
+    for entry in entries or []:
+        page = act(A, entry)
+    key = confirm(page)
     assert key.startswith("a:m:ok:")
     click(A, key)
     click(A, key)
@@ -170,7 +172,7 @@ click(A, "a:m:debit:202")
 assert "Недостаточно" in act(A, "41")["text"]
 click(A, "a:m:credit:202")
 assert "Допустимо" in act(A, "10001")["text"]
-change("set:plus", "3", "three")
+change("set:plus", "3", ["three"])
 change("sub:plus", "2")
 change("send:202:plus", "voucher <test>")
 assert m.total(db, 0, "plus") == 0 and m.total(db, U) == 4022
@@ -197,7 +199,7 @@ def timeout(*args, **kwargs):
     raise m.requests.Timeout()
 
 
-change("add:plus", "1", "four")
+change("add:plus", "1", ["four"])
 for failure, expected in [(reject, 1), (timeout, 0)]:
     change("send:202:plus", "test")
     m.call = failure
@@ -395,7 +397,7 @@ assert [r[0]["callback_data"] for r in rows] == [
 ]
 assert rows[0][0]["text"] == "ChatGPT Plus · 459,75 ₽ · 0 шт."
 assert "style" not in rows[-1][0]
-change("add:bundle", "2", "five\nsix")
+change("add:bundle", "2", ["five", "six"])
 rows = click(U, "shop")["reply_markup"]["inline_keyboard"]
 assert all("style" not in b for line in rows for b in line)
 assert rows[1][0]["text"] == "ChatGPT Plus + Codex · 459,75 ₽ · 2 шт."
@@ -420,15 +422,17 @@ for _, payload in log:
         assert all("style" not in b for b in line)
 print("PASS: all Telegram buttons use neutral styling")
 
-assert "five" in click(A, "a:m:labels:bundle")["text"]
-assert "Нет доступа" in click(U, "a:m:labels:bundle")["text"]
+unit = confirm(click(A, "a:m:labels:bundle"))
+assert "five" in click(A, unit)["text"]
+assert "Нет доступа" in click(U, unit)["text"]
 click(A, "a:m:add:plus")
-act(A, "1")
-assert "Повтор" in act(A, "five")["text"]
+act(A, "2")
+act(A, "unfinished")
 click(A, "a:panel")
+assert num("select count(*) from intake") == 0
 assert num("select count(*) from stock_labels where used_by is null") == 2
-change("add:activation", "2")
-print("PASS: per-account labels, duplicate protection and service stock")
+change("add:activation", "2", ["service one", "service two"])
+print("PASS: item details, permissions, cancellation, service stock")
 
 m.call = api
 assert "a:roles" in str(act(A, "/admin"))
@@ -494,3 +498,39 @@ assert "отклонил" in log[-1][1]["text"] and m.can_manage(db, V)
 print(
     "PASS: instant panel, revoke before delivery, duplicate grant, owner feedback, direct access"
 )
+
+import re
+
+click(A, "a:m:add:plus")
+assert "1 из 10" in act(A, "10")["text"]
+for i in range(10):
+    page = act(A, f"Описание {i}\nДополнение <{i}>", seq=80000 + i)
+    if i < 9:
+        assert f"{i+2} из 10" in page["text"]
+assert m.total(db, 0, "plus") == 0
+key = confirm(page)
+result = click(A, key)
+codes = re.findall(r"[A-Z][0-9]{4}", result["text"])
+assert len(set(codes)) == 10
+click(A, key)
+assert m.total(db, 0, "plus") == 10
+assert "Дополнение &lt;0&gt;" in click(A, confirm(click(A, "a:m:labels:plus")))["text"]
+assert (
+    num(
+        "select count(*) from stock_details join stock_labels on id=unit where used_by is null"
+    )
+    == 14
+)
+assert (
+    num(
+        "select count(*) from stock_details join stock_labels on id=unit where used_by is not null"
+    )
+    == 1
+)
+click(A, "a:m:add:bundle")
+act(A, "2")
+act(A, "one", seq=90000)
+act(A, "one", seq=90000)
+assert num("select json_array_length(items) from intake") == 1
+click(A, "home")
+print("PASS: 10 separate entries, multiline data, unique numbers, no double submit")
