@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import secrets
 import hashlib
 import html
 import logging
@@ -55,10 +56,14 @@ def connect(path):
     CREATE INDEX IF NOT EXISTS totals ON movements(customer,sku);
     CREATE TABLE IF NOT EXISTS stock_labels(id INTEGER PRIMARY KEY,sku TEXT NOT NULL,label TEXT NOT NULL UNIQUE,used_by INTEGER);
     CREATE INDEX IF NOT EXISTS available_labels ON stock_labels(sku,used_by,id);
-    CREATE TABLE IF NOT EXISTS pending(token TEXT PRIMARY KEY,target INTEGER,sku TEXT,delta INTEGER,before_value INTEGER,payload TEXT,expires INTEGER);
+    CREATE TABLE IF NOT EXISTS staff(uid INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS broadcast_owner(aid INTEGER PRIMARY KEY, actor INTEGER);
+    CREATE TABLE IF NOT EXISTS staff_pending(actor INTEGER,token TEXT PRIMARY KEY,target INTEGER,sku TEXT,delta INTEGER,before_value INTEGER,payload TEXT,expires INTEGER);
     UPDATE queue SET status='unknown' WHERE status='sending';
     UPDATE queue SET body='' WHERE id IN (SELECT qid FROM movements WHERE sku!='') AND status!='queued';
+    CREATE TABLE IF NOT EXISTS pending(token TEXT PRIMARY KEY);
     DELETE FROM pending;
+    DELETE FROM staff_pending;
 
     """)
     return db
@@ -106,6 +111,12 @@ def card(tid):
             button("Открыть №" + str(tid), "a:view:" + str(tid)),
         ]
     ]
+
+
+def can_manage(db, uid):
+    return admin(uid) or bool(
+        db.execute("SELECT 1 FROM staff WHERE uid=?", (uid,)).fetchone()
+    )
 
 
 def accepted(db, uid, action, msg, bot):
@@ -168,10 +179,10 @@ def accepted(db, uid, action, msg, bot):
             typing = True
         else:
             action = "home"
-    if action.startswith("a:") and not admin(uid):
+    if action.startswith("a:") and not can_manage(db, uid):
         return screen("403", tr("Нет доступа.", "Access denied."), home)
-    if admin(uid) and not action.startswith("a:m:ok:"):
-        db.execute("DELETE FROM pending")
+    if can_manage(db, uid) and not action.startswith(("a:m:ok:", "a:roles:ok:")):
+        db.execute("DELETE FROM staff_pending WHERE actor=?", (uid,))
     if action in ("ru", "en", "RUB", "USDT"):
         field = "lang" if action in ("ru", "en") else "currency"
         db.execute(f"UPDATE users SET {field}=? WHERE uid=?", (action, uid))
@@ -222,7 +233,7 @@ def accepted(db, uid, action, msg, bot):
             home,
         )
     if action in ("help", "support"):
-        if admin(uid):
+        if can_manage(db, uid):
             return admin_page(db, uid, "a:panel", {}, False)
         if not typing:
             waiting(db, uid, "help")
@@ -457,7 +468,7 @@ def accepted(db, uid, action, msg, bot):
             row(t("Пользовательское соглашение", "Terms of use"), "terms"),
         ]
     )
-    if admin(uid):
+    if can_manage(db, uid):
         keys.append(row("Админ-панель", "a:panel", "primary"))
     return (
         f"<b>{BRAND}</b> → "
@@ -534,7 +545,6 @@ def ledger(db, customer=None):
 
 
 def manage(db, uid, action, msg, typing):
-    import secrets
 
     panel = row("Назад · Управление", "a:panel")
     back = row("Назад · Склад", "a:m:stock")
@@ -585,8 +595,17 @@ def manage(db, uid, action, msg, typing):
             )
         token = secrets.token_hex(12)
         db.execute(
-            "INSERT INTO pending VALUES(?,?,?,?,?,?,?)",
-            (token, 0, sku, delta, before, json.dumps(labels), int(time.time()) + 600),
+            "INSERT INTO staff_pending VALUES(?,?,?,?,?,?,?,?)",
+            (
+                uid,
+                token,
+                0,
+                sku,
+                delta,
+                before,
+                json.dumps(labels),
+                int(time.time()) + 600,
+            ),
         )
         return screen(
             PRODUCTS[sku][0],
@@ -640,8 +659,8 @@ def manage(db, uid, action, msg, typing):
             return ask(title, "Допустимая цена от 0,01 до 10 000 ₽.")
         token = secrets.token_hex(12)
         db.execute(
-            "INSERT INTO pending VALUES(?,?,?,?,?,?,?)",
-            (token, -1, sku, amount - old, old, "price", int(time.time()) + 600),
+            "INSERT INTO staff_pending VALUES(?,?,?,?,?,?,?,?)",
+            (uid, token, -1, sku, amount - old, old, "price", int(time.time()) + 600),
         )
         return screen(
             title,
@@ -651,10 +670,10 @@ def manage(db, uid, action, msg, typing):
         )
     if op == "ok":
         p = db.execute(
-            "SELECT * FROM pending WHERE token=? AND expires>?",
-            (parts[-1], time.time()),
+            "SELECT * FROM staff_pending WHERE actor=? AND token=? AND sku!='role' AND expires>?",
+            (uid, parts[-1], time.time()),
         ).fetchone()
-        db.execute("DELETE FROM pending")
+        db.execute("DELETE FROM staff_pending WHERE actor=?", (uid,))
         if not p:
             return screen(
                 "Операция закрыта",
@@ -683,6 +702,13 @@ def manage(db, uid, action, msg, typing):
             labels = json.loads(p["payload"] or "[]")
             if len(labels) != delta or target:
                 return screen("Отменено", "Нужны метки аккаунтов.", back)
+            if any(
+                db.execute("SELECT 1 FROM stock_labels WHERE label=?", (x,)).fetchone()
+                for x in labels
+            ):
+                return screen(
+                    "Отменено", "Метка уже использована другим администратором.", back
+                )
             db.executemany(
                 "INSERT INTO stock_labels(sku,label) VALUES(?,?)",
                 [(sku, x) for x in labels],
@@ -854,8 +880,8 @@ def manage(db, uid, action, msg, typing):
         )
     token = secrets.token_hex(12)
     db.execute(
-        "INSERT INTO pending VALUES(?,?,?,?,?,?,?)",
-        (token, target, sku, delta, before, payload, int(time.time()) + 600),
+        "INSERT INTO staff_pending VALUES(?,?,?,?,?,?,?,?)",
+        (uid, token, target, sku, delta, before, payload, int(time.time()) + 600),
     )
     if target:
         note = f"Клиент   <code>{target}</code>\n" + note
@@ -873,9 +899,117 @@ def manage(db, uid, action, msg, typing):
     )
 
 
-def admin_page(db, uid, action, msg, typing):
+def roles(db, uid, action, msg, typing):
     if not admin(uid):
         raise PermissionError
+    back = row("Назад · Администраторы", "a:roles")
+    if action.startswith("a:roles:ok:"):
+        change = db.execute(
+            "SELECT * FROM staff_pending WHERE actor=? AND token=? AND sku='role' AND expires>?",
+            (uid, action.split(":")[-1], time.time()),
+        ).fetchone()
+        if not change:
+            return screen("Доступ", "Подтверждение устарело.", back)
+        db.execute("DELETE FROM staff_pending WHERE actor=?", (uid,))
+        target = change["target"]
+        if admin(target):
+            return screen("Доступ", "Права владельца защищены.", back)
+        grant = change["delta"] == 1
+        db.execute(
+            (
+                "INSERT OR IGNORE INTO staff VALUES(?)"
+                if grant
+                else "DELETE FROM staff WHERE uid=?"
+            ),
+            (target,),
+        )
+        db.execute("DELETE FROM draft WHERE uid=?", (target,))
+        db.execute("DELETE FROM staff_pending WHERE actor=?", (target,))
+        db.execute(
+            "UPDATE announcements SET status='cancel' WHERE status='preview' AND id IN (SELECT aid FROM broadcast_owner WHERE actor=?)",
+            (target,),
+        )
+        return screen(
+            "Доступ",
+            f"ID {target} · "
+            + (
+                "Доступ выдан. Команда /admin доступна." if grant else "Доступ отозван."
+            ),
+            back,
+        )
+    if action in ("a:roles:add", "a:roles:remove"):
+        grant = action.endswith(":add")
+        title = "Выдать доступ" if grant else "Отозвать доступ"
+        raw = msg.get("text", "").strip()
+        if not typing or not re.fullmatch("[1-9][0-9]{0,15}", raw) or int(raw) >= 2**52:
+            waiting(db, uid, action)
+            return screen(title, "Введите числовой Telegram user ID.", back)
+        target = int(raw)
+        if admin(target):
+            return screen(title, "Права владельца защищены.", back)
+        if can_manage(db, target) == grant:
+            return screen(
+                title,
+                "Уже администратор." if grant else "Нет прав администратора.",
+                back,
+            )
+        token = secrets.token_hex(12)
+        db.execute(
+            "INSERT INTO staff_pending VALUES(?,?,?,?,?,?,?,?)",
+            (
+                uid,
+                token,
+                target,
+                "role",
+                1 if grant else -1,
+                0,
+                "",
+                int(time.time()) + 600,
+            ),
+        )
+        note = (
+            "Будут доступны клиенты, балансы, склад, выдачи, цены, поддержка, рассылки и настройки магазина. Назначать администраторов сможете только вы."
+            if grant
+            else "Старые кнопки управления перестанут работать."
+        )
+        return screen(
+            title,
+            f"Telegram ID · <code>{target}</code>\n\n" + note,
+            row(title, "a:roles:ok:" + token),
+            back,
+        )
+    match = re.fullmatch(r"a:roles:page:([0-9]{1,8})", action)
+    offset = int(match[1]) if match else 0
+    users = db.execute(
+        "SELECT uid FROM staff ORDER BY uid LIMIT 21 OFFSET ?", (offset,)
+    ).fetchall()
+    lines = [f"<code>{r[0]}</code>" for r in users[:20]]
+    nav = []
+    if offset:
+        nav.append(row("Предыдущие", f"a:roles:page:{max(0,offset-20)}"))
+    if len(users) > 20:
+        nav.append(row("Следующие", f"a:roles:page:{offset+20}"))
+    return screen(
+        "Администраторы",
+        "\n".join(lines) or "Назначенных администраторов нет.",
+        row("Выдать по ID", "a:roles:add"),
+        row("Отозвать по ID", "a:roles:remove"),
+        *nav,
+        row("Назад · Управление", "a:panel"),
+    )
+
+
+def admin_page(db, uid, action, msg, typing):
+    if not can_manage(db, uid):
+        raise PermissionError
+    if action.startswith("a:roles"):
+        if not admin(uid):
+            return screen(
+                "403",
+                "Только владелец может управлять доступом.",
+                row("Назад", "a:panel"),
+            )
+        return roles(db, uid, action, msg, typing)
     panel = row("Назад · Управление", "a:panel")
     home = row("Назад · Меню", "home")
     cancel = row("Отмена", "a:panel")
@@ -911,7 +1045,7 @@ def admin_page(db, uid, action, msg, typing):
         return screen(
             "Логотипы",
             "Создать или подключить набор ChatGPT и Codex от имени владельца бота? Для показа нужен доступ к кастомным эмодзи.",
-            row("Подключить набор", "a:install", "primary"),
+            *([row("Подключить набор", "a:install", "primary")] if admin(uid) else []),
             *[
                 [button(ICONS[k], "a:icon:" + k) for k in list(ICONS)[i : i + 2]]
                 for i in range(0, len(ICONS), 2)
@@ -935,6 +1069,7 @@ def admin_page(db, uid, action, msg, typing):
                 button("Склад", "a:m:stock", "primary"),
             ],
             [button(f"Входящие · {tickets}", "a:list:0"), button("Журнал", "a:m:log")],
+            *([row("Администраторы", "a:roles")] if admin(uid) else []),
             row("Логотипы каталога", "a:icons"),
             [
                 button("Объявление", "a:post"),
@@ -989,10 +1124,14 @@ def admin_page(db, uid, action, msg, typing):
         if not 1 <= len(body) <= 3500:
             waiting(db, uid, action)
             return screen("Объявление", "Нужен текст от 1 до 3500 знаков.", cancel)
-        db.execute("UPDATE announcements SET status='cancel' WHERE status='preview'")
+        db.execute(
+            "UPDATE announcements SET status='cancel' WHERE status='preview' AND id IN (SELECT aid FROM broadcast_owner WHERE actor=?)",
+            (uid,),
+        )
         aid = db.execute(
             "INSERT INTO announcements(body,status) VALUES(?,'preview')", (body,)
         ).lastrowid
+        db.execute("INSERT INTO broadcast_owner VALUES(?,?)", (aid, uid))
         db.execute(
             "INSERT INTO audience SELECT ?,uid FROM users WHERE uid!=? AND uid NOT IN (SELECT uid FROM muted)",
             (aid, uid),
@@ -1009,6 +1148,10 @@ def admin_page(db, uid, action, msg, typing):
         return screen("Управление", "Действие недоступно.", panel)
     verb, num = m[1], int(m[2])
     if verb in ("send", "cancel"):
+        if not db.execute(
+            "SELECT 1 FROM broadcast_owner WHERE actor=? AND aid=?", (uid, num)
+        ).fetchone():
+            return screen("Объявление", "Чужой или устаревший черновик.", panel)
         status = "sent" if verb == "send" else "cancel"
         if not db.execute(
             "UPDATE announcements SET status=? WHERE id=? AND status='preview'",
@@ -1483,7 +1626,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v10 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v11 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(

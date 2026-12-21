@@ -429,3 +429,37 @@ click(A, "a:panel")
 assert num("select count(*) from stock_labels where used_by is null") == 2
 change("add:activation", "2")
 print("PASS: per-account labels, duplicate protection and service stock")
+
+m.call = api
+assert "a:roles" in str(act(A, "/admin"))
+click(A, "a:roles:add")
+assert "защищены" in act(A, str(A))["text"]
+click(A, "a:roles:add")
+grant = confirm(act(A, str(V)))
+assert "Нет доступа" in click(V, grant)["text"]
+click(A, grant)
+assert m.can_manage(db, V) and m.owner(db) == A
+assert "a:m:stock" in str(act(V, "/admin")) and "a:roles" not in str(act(V, "/admin"))
+for action in ["a:roles", "a:roles:add", "a:roles:remove", grant]:
+    assert "Только владелец" in click(V, action)["text"]
+assert not m.can_manage(db, U)
+click(V, "a:m:price:bundle")
+staff_key = confirm(act(V, "123"))
+click(A, "a:m:price:plus")
+own_key = confirm(act(A, "222"))
+click(V, staff_key)
+click(A, own_key)
+assert m.price_list(db)["plus"] == 22200 and m.price_list(db)["bundle"] == 12300
+click(V, "a:m:price:plus")
+stale = confirm(act(V, "333"))
+click(A, "a:roles:remove")
+remove = confirm(act(A, str(V)))
+click(A, remove)
+click(A, grant)
+assert not m.can_manage(db, V) and m.owner(db) == A
+assert "Нет доступа" in click(V, stale)["text"]
+assert "Нет доступа" in act(V, "/admin")["text"]
+assert m.price_list(db)["plus"] == 22200
+print(
+    "PASS: owner-only grant/revoke, replay, independent operations and revoked access"
+)
