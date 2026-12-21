@@ -3,7 +3,7 @@ import os, json, time, sqlite3, logging, html
 import requests
 
 SHOP = "https://funpay.com/users/12088170/"
-BRAND = html.escape(os.getenv("STORE_NAME", "DEWSTORE")[:60])
+BRAND = html.escape(os.getenv("STORE_NAME", "Falling Soul Shop")[:60])
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TOKEN")
 DB = os.getenv("DB_PATH", "store.sqlite3")
 http = requests.Session()
@@ -61,13 +61,18 @@ def page(db,uid,action,bot):
             [b(tr("Реферальная программа","Referral program"),"ref")],
             [b(tr("⇩  Политика конфиденциальности","⇩  Privacy policy"),"privacy")],
             [b(tr("⇩  Пользовательское соглашение","⇩  Terms of use"),"terms")]])
+    unavailable=tr("Оплата временно недоступна","Payments temporarily unavailable")
     if action=="shop":
-        text=tr("Выберите предложение. Цены и наличие уточняйте на FunPay. Часть товаров доступна по предзаказу.",
-                "Select an offer. Check prices and stock on FunPay. Some products require a pre-order.")
-        offers=[("ChatGPT Plus",85950252),("ChatGPT Plus + Codex · "+tr("предзаказ","pre-order"),85948341),
-                ("Grok Plus + Cursor Premium",85678521)]
-        keys=[[b(title,"https://funpay.com/lots/offer?id="+str(n))] for title,n in offers]
-        return f"<b>{BRAND}  /  {tr('Каталог','Catalog')}</b>\n\n{text}",keys+[[b(tr("Все предложения","All offers"),SHOP,True)],back]
+        keys=[[b(f"{item[0 if lang=='ru' else 1]}  ·  {item[2]} ₽","item:"+sku)]
+              for sku,item in PRODUCTS.items()]
+        return f"<b>{BRAND}  /  {tr('Каталог','Catalog')}</b>\n\n{unavailable}",keys+[back]
+    if action.startswith("item:") and action[5:] in PRODUCTS:
+        sku=action[5:]
+        ru,en,rub=PRODUCTS[sku]
+        title=tr(ru,en)
+        return (f"<b>{title}</b>\n\n{tr('Цена','Price')}: <b>{rub} ₽</b>\n"
+                f"{tr('Способ оплаты','Payment method')}: Telegram Stars\n\n{unavailable}",
+                [[b("☆  "+unavailable,"stars:"+sku)],[b(tr("‹ Каталог","‹ Catalog"),"shop")],back])
     if action=="lang":
         return "<b>Язык / Language</b>",[[b("Русский","ru"),b("English","en")],back]
     if action=="currency":
@@ -80,13 +85,13 @@ def page(db,uid,action,bot):
         return tr(f"<b>Приглашено друзей: {n}</b>\n\nПоделитесь ссылкой. Учитывается первый запуск нового пользователя. Денежных бонусов пока нет.",
                   f"<b>Friends invited: {n}</b>\n\nShare your link. Only new users count. No cash rewards yet.")+f"\n\n{link}",[back]
     texts={
-        "balance":f"<b>{account}: {balance}</b>\n\n"+tr("Пополнение в боте отключено. Оплата заказа проходит на FunPay.","Top-ups are disabled. Pay for orders on FunPay."),
-        "help":tr("Откройте магазин, выберите товар и уточните наличие у продавца. По вопросам выдачи пишите в чат заказа на FunPay. Никому не сообщайте пароль или код входа.",
-                  "Select an offer and check availability with the seller. Contact the seller in your FunPay order chat. Never share passwords or login codes."),
+        "balance":f"<b>{account}: {balance}</b>\n\n"+tr("Пополнение и оплата временно недоступны.","Top-ups and payments are temporarily unavailable."),
+        "help":tr("Выберите товар в каталоге. Оплата через Telegram Stars пока отключена. Никому не сообщайте пароль или код входа.",
+                  "Select a product. Telegram Stars payments are disabled. Never share passwords or login codes."),
         "privacy":tr("Бот хранит Telegram ID, дату регистрации, язык, валюту и связь с пригласившим для работы профиля и подсчёта приглашений. Данные хранятся до удаления. Запросить удаление можно у продавца на FunPay. История сообщений и платёжные данные в базе бота не сохраняются.",
                      "The bot stores Telegram ID, join date, language, currency and referrer for profiles and invite counts until deletion. Contact the seller on FunPay to request deletion. No chat history or payment details are stored in the bot database."),
-        "terms":tr("Бот показывает каталог. Условия, цена и сроки выдачи указаны в предложении продавца. Перед оплатой проверьте описание и наличие. Заказы, оплата и споры обрабатываются на FunPay.",
-                   "The bot lists products. Check offer details, availability, delivery time and price before purchase. FunPay handles orders, payments and disputes.")}
+        "terms":tr("Бот показывает каталог. Условия, цена и сроки выдачи указаны в предложении продавца. Перед оплатой проверьте описание и наличие. Оформление заказов в боте пока отключено.",
+                   "The bot lists products. Check offer details, availability, delivery time and price before purchase. Checkout is currently disabled.")}
     return texts.get(action,texts["help"]),[[b(tr("Связаться с продавцом","Contact seller"),SHOP)],back]
 
 
@@ -106,12 +111,38 @@ def call(method, **params):
     return data["result"]
 
 
+PRODUCTS={
+    "plus":("ChatGPT Plus","ChatGPT Plus",250),
+    "bundle":("ChatGPT Plus + Codex","ChatGPT Plus + Codex",320),
+    "activation":("Активация Codex","Codex activation",70),
+}
+
+
+def stars_invoice(uid,sku,amount_xtr,order_id):
+    """Build only. The live bot does not issue invoices or approve checkout."""
+    if type(amount_xtr) is not int or amount_xtr<=0:
+        raise ValueError("Set a positive integer price in Stars")
+    title=PRODUCTS[sku][0]
+    return dict(chat_id=uid,title=title,description=title,
+                payload=f"order:{order_id}:{uid}:{sku}",currency="XTR",
+                provider_token="",prices=[dict(label=title,amount=amount_xtr)])
+
+
 def handle(db,update,bot):
+    if "pre_checkout_query" in update:
+        call("answerPreCheckoutQuery",pre_checkout_query_id=update["pre_checkout_query"]["id"],
+             ok=False,error_message="Оплата временно недоступна / Payments unavailable")
+        return
     cb=update.get("callback_query",{})
     msg=cb.get("message") or update.get("message",{})
     uid=(cb or msg).get("from",{}).get("id")
     chat=msg.get("chat",{})
     if not uid or chat.get("type")!="private" or uid!=chat.get("id"):
+        return
+    if cb.get("data","").startswith("stars:"):
+        lang=db.execute("SELECT lang FROM users WHERE uid=?",(uid,)).fetchone()
+        call("answerCallbackQuery",callback_query_id=cb["id"],show_alert=True,
+             text="Payments temporarily unavailable" if lang and lang[0]=="en" else "Оплата временно недоступна")
         return
     if cb:
         try:
@@ -142,7 +173,7 @@ def main():
                 bot=call("getMe")["username"]
                 print("Started @"+bot,flush=True)
             row=db.execute("SELECT offset FROM state WHERE id=1").fetchone()
-            for u in call("getUpdates",offset=row[0] if row else 0,timeout=25,allowed_updates=["message","callback_query"]):
+            for u in call("getUpdates",offset=row[0] if row else 0,timeout=25,allowed_updates=["message","callback_query","pre_checkout_query"]):
                 try:
                     handle(db,u,bot)
                 except APIError as exc:

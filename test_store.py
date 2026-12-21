@@ -19,3 +19,17 @@ m.handle(db,{"message":msg},"demo")
 m.handle(db,{"callback_query":{"from":{"id":1},"id":"a","message":msg,"data":"shop"}},"demo")
 assert calls==["sendMessage","answerCallbackQuery","editMessageText"]
 print("PASS")
+for sku,price in zip(m.PRODUCTS,[250,320,70]):
+    body,buttons=m.page(db,1,"item:"+sku,"demo")
+    assert str(price)+" ₽" in body
+    data=buttons[0][0]["callback_data"]
+    assert data=="stars:"+sku
+    m.handle(db,{"callback_query":{"from":{"id":1},"id":"a","message":msg,"data":data}},"demo")
+    assert calls[-1]=="answerCallbackQuery"
+    inv=m.stars_invoice(1,sku,10,5)
+    assert inv["currency"]=="XTR" and inv["prices"][0]["amount"]==10
+assert "sendInvoice" not in calls
+m.call=lambda method,**kw:calls.append((method,kw))
+m.handle(db,{"pre_checkout_query":{"id":"test"}},"demo")
+assert calls[-1][0]=="answerPreCheckoutQuery" and calls[-1][1]["ok"] is False
+print("PASS: Stars disabled")
