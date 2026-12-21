@@ -90,7 +90,7 @@ def confirm(page):
     return page["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
 
 
-assert "danger" in str(click(U, "shop"))
+assert "0 шт." in str(click(U, "shop"))
 assert "pay:plus" in str(click(U, "item:plus"))
 click(A, "a:m:add:plus")
 key = confirm(act(A, "2"))
@@ -99,7 +99,7 @@ click(A, key)
 click(A, key)
 assert m.total(db, 0, "plus") == 2
 assert "url" not in str(click(U, "item:plus")["reply_markup"])
-assert click(U, "shop")["reply_markup"]["inline_keyboard"][0][0]["style"] == "success"
+assert "2 шт." in str(click(U, "shop"))
 act(V, "/start ref_202")
 assert "1" in click(U, "ref")["text"]
 act(V, "/stop")
@@ -265,7 +265,7 @@ for sku in m.PRODUCTS:
     page = click(U, "item:" + sku + ":5")
     rows = page["reply_markup"]["inline_keyboard"]
     assert all(len(r) == 1 for r in rows)
-    assert rows[0][0]["style"] == "danger" and "style" not in rows[-1][0]
+    assert all("style" not in b for line in rows for b in line)
     assert str(5 * review.PRICES[sku] // 100) in rows[0][0]["text"]
     assert "item:" + sku + ":6" in str(click(U, rows[1][0]["callback_data"]))
     assert "1 ×" in str(click(U, "item:" + sku + ":0"))
@@ -392,7 +392,7 @@ assert rows[0][0]["text"] == "ChatGPT Plus · 459,75 ₽ · 0 шт."
 assert "style" not in rows[-1][0]
 change("add:bundle", "2")
 rows = click(U, "shop")["reply_markup"]["inline_keyboard"]
-assert [x[0].get("style") for x in rows] == ["danger", "success", "danger", None]
+assert all("style" not in b for line in rows for b in line)
 assert rows[1][0]["text"] == "ChatGPT Plus + Codex · 459,75 ₽ · 2 шт."
 print("PASS: live price and stock rows, mixed availability")
 
@@ -409,3 +409,8 @@ assert [x[0] for x in log[-2:]] == ["editMessageText", "sendMessage"]
 assert all(len(x[1]["text"]) <= 4096 for x in log[-2:])
 assert "1.1." in log[-2][1]["text"] and "10.1." in log[-1][1]["text"]
 print("PASS: complete terms in one rich message or automatic fallback")
+
+for _, payload in log:
+    for line in payload.get("reply_markup", {}).get("inline_keyboard", []):
+        assert all("style" not in b for b in line)
+print("PASS: all Telegram buttons use neutral styling")

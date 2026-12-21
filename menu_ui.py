@@ -36,7 +36,7 @@ def button(text, target, style=None, icon=None):
     if style is not None:
         if style not in ("primary", "success", "danger"):
             raise ValueError(style)
-        item["style"] = style
+        # Keep legacy style arguments compatible, but use the neutral Telegram theme everywhere.
     if icon:
         if not re.fullmatch("[0-9]{1,20}", str(icon)):
             raise ValueError("Invalid emoji ID")
