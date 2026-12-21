@@ -285,3 +285,24 @@ m.handle(
 assert "123456789" in str(click(U, "home")["reply_markup"])
 assert "123456789" in str(click(U, "item:plus")["reply_markup"])
 print("PASS: quantity layout, price preview, menu emoji")
+
+click(U, "ru")
+for sku in m.PRODUCTS:
+    card = click(U, "item:" + sku)["text"]
+    assert (
+        review.DESCRIPTIONS[sku][0] in card and "4 часа" in card and "24 часов" in card
+    )
+for lang in ("ru", "en"):
+    click(U, lang)
+    for action in ("privacy", "terms", "terms:2"):
+        result = click(U, action)
+        assert "/support" in result["text"] and len(result["text"]) < 4096
+        if action == "terms":
+            assert "terms:2" in str(result) and review.DELIVERY in result["text"]
+        if action == "terms:2":
+            assert "7.4." in result["text"] and "24 часов" in result["text"]
+        assert (
+            "ваш сайт" not in result["text"]
+            and "Укажите актуальную" not in result["text"]
+        )
+print("PASS: warranty, descriptions, document pages and refund window")

@@ -306,9 +306,15 @@ def accepted(db, uid, action, msg, bot):
             )
             if n and qty > n:
                 available = tr("Доступно только", "Only available") + f" · {n}"
-            note = f"<b>{price}</b>   ·   {qty} × {unit//100} ₽\n{available}\n\n" + tr(
-                "Расчёт без бронирования. Оплата отключена.",
-                "Estimate only. No reservation or payment.",
+            i = 0 if ru else 1
+            note = (
+                f"{review.DESCRIPTIONS[sku][i]}\n\n"
+                f"<blockquote><b>{price}</b>   ·   {qty} × {unit//100} ₽\n{available}</blockquote>\n"
+                f"<b>{review.WARRANTY[i]}</b>\n{review.REFUND[i]}\n\n"
+                + tr(
+                    "Расчёт без бронирования. Оплата отключена.",
+                    "Estimate only. No reservation or payment.",
+                )
             )
             return screen(
                 name,
@@ -366,6 +372,9 @@ def accepted(db, uid, action, msg, bot):
             ],
             home,
         )
+    page = 1 if action == "terms:2" else 0
+    if page:
+        action = "terms"
     if action in ("privacy", "terms", "info", "prices"):
         ru = user["lang"] == "ru"
         if action in ("prices", "info"):
@@ -377,7 +386,22 @@ def accepted(db, uid, action, msg, bot):
             if action == "privacy"
             else tr("Пользовательское соглашение", "Terms of use")
         )
-        return screen(title, review.document(action, ru, bot), helpbtn, home)
+        docs = review.pages(action, bot)
+        nav = []
+        if len(docs) > 1:
+            title += f" · {page+1}/{len(docs)}"
+            nav.append(
+                row(
+                    (
+                        tr("‹ Разделы 1–5", "‹ Sections 1–5")
+                        if page
+                        else tr("Разделы 6–10 ›", "Sections 6–10 ›")
+                    ),
+                    "terms" if page else "terms:2",
+                    "primary",
+                )
+            )
+        return screen(title, docs[page], *nav, helpbtn, home)
     if action == "balance":
         return screen(
             tr("Баланс", "Balance"),
@@ -435,7 +459,7 @@ def accepted(db, uid, action, msg, bot):
             button(t("Настройки", "Settings"), "lang"),
         ],
         [
-            button(t("Баланс", "Balance") + " · " + money(total(db, uid)), "balance"),
+            button(t("История баланса", "Balance history"), "balance"),
             button(t("Цены и тарифы", "Prices"), "prices"),
         ],
         [
@@ -448,7 +472,7 @@ def accepted(db, uid, action, msg, bot):
     if admin(uid):
         keys.append(panel)
     return (
-        f"<b>{BRAND}</b>\n{t('Нейросети и подписки', 'AI tools and subscriptions')}\n\n<b>{status}</b>",
+        f"<b>{BRAND}</b>   ✦   {t('Нейросети и подписки','AI tools and subscriptions')}\n\n<blockquote>{t('Баланс','Balance')}   <b>{money(total(db,uid))}</b>\n{status}</blockquote>\n{t('Выберите раздел или откройте все товары.','Select a category or browse all products.')}",
         keys,
     )
 
@@ -1307,7 +1331,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v3 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v4 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(
