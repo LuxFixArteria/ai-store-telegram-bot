@@ -84,7 +84,22 @@ assert log[-1][1]["chat_id"] == U
 click(A, "a:close:1")
 assert num("select status from tickets") == "closed"
 click(A, "a:on")
-assert "85948333" in str(click(U, "shop"))
+
+
+def confirm(page):
+    return page["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+
+
+assert "danger" in str(click(U, "shop"))
+assert "85948333" not in str(click(U, "item:plus"))
+click(A, "a:m:add:plus")
+key = confirm(act(A, "2"))
+assert "Нет доступа" in click(U, key)["text"]
+click(A, key)
+click(A, key)
+assert m.total(db, 0, "plus") == 2
+assert "85948333" in str(click(U, "item:plus"))
+assert click(U, "shop")["reply_markup"]["inline_keyboard"][0][0]["style"] == "success"
 act(V, "/start ref_202")
 assert "1" in click(U, "ref")["text"]
 act(V, "/stop")
@@ -127,3 +142,59 @@ for bad in (1000001, -1, 0, True, 1.1):
         continue
     raise AssertionError(bad)
 print("PASS: review documents, prices, limits")
+
+click(A, "a:m:find")
+assert "202" in act(A, "202")["text"]
+
+
+def change(action, text):
+    click(A, "a:m:" + action)
+    key = confirm(act(A, text))
+    assert key.startswith("a:m:ok:")
+    click(A, key)
+    click(A, key)
+
+
+change("credit:202", "50,23")
+change("debit:202", "10.01")
+assert m.total(db, U) == 4022 and m.total(db, V) == 0
+click(A, "a:m:debit:202")
+assert "Недостаточно" in act(A, "41")["text"]
+click(A, "a:m:credit:202")
+assert "Допустимо" in act(A, "10001")["text"]
+change("set:plus", "3")
+change("sub:plus", "2")
+change("send:202:plus", "voucher <test>")
+assert m.total(db, 0, "plus") == 0 and m.total(db, U) == 4022
+assert "недоступна" in click(A, "a:m:send:202:plus")["text"]
+drain()
+assert (
+    sum(
+        1
+        for _, args in log
+        if args.get("chat_id") == U and "voucher &lt;test&gt;" in args.get("text", "")
+    )
+    == 1
+)
+assert num("select count(*) from queue where body like '%voucher%'") == 0
+assert "отправлено" in click(A, "a:m:log")["text"]
+print("PASS: ledger, delivery, stock, owner, replay")
+
+
+def reject(*args, **kwargs):
+    raise m.APIError(403)
+
+
+def timeout(*args, **kwargs):
+    raise m.requests.Timeout()
+
+
+change("add:plus", "1")
+for failure, expected in [(reject, 1), (timeout, 0)]:
+    change("send:202:plus", "test")
+    m.call = failure
+    m.deliver(db, 1)
+    m.call = api
+    drain()
+    assert m.total(db, 0, "plus") == expected
+print("PASS: failed delivery rollback and ambiguous timeout")

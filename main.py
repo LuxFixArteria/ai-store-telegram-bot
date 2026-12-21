@@ -47,7 +47,13 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS links(mid INTEGER PRIMARY KEY, tid INTEGER);
     CREATE TABLE IF NOT EXISTS customer_links(uid INTEGER,mid INTEGER,PRIMARY KEY(uid,mid));
     CREATE TABLE IF NOT EXISTS processed(id INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,customer INTEGER,target INTEGER,sku TEXT,delta INTEGER,qid INTEGER,stamp TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE INDEX IF NOT EXISTS totals ON movements(customer,sku);
+    CREATE TABLE IF NOT EXISTS pending(token TEXT PRIMARY KEY,target INTEGER,sku TEXT,delta INTEGER,before_value INTEGER,payload TEXT,expires INTEGER);
     UPDATE queue SET status='unknown' WHERE status='sending';
+    UPDATE queue SET body='' WHERE id IN (SELECT qid FROM movements WHERE sku!='') AND status!='queued';
+    DELETE FROM pending;
+
     """)
     return db
 
@@ -167,15 +173,19 @@ def accepted(db, uid, action, msg, bot):
             action = "home"
     if action.startswith("a:") and not admin(uid):
         return screen("403", tr("Нет доступа.", "Access denied."), home)
+    if admin(uid) and not action.startswith("a:m:ok:"):
+        db.execute("DELETE FROM pending")
     if action in ("ru", "en", "RUB", "USDT"):
         field = "lang" if action in ("ru", "en") else "currency"
         db.execute(f"UPDATE users SET {field}=? WHERE uid=?", (action, uid))
         action = "home"
     if action in ("mute", "unmute"):
         db.execute(
-            "INSERT OR IGNORE INTO muted VALUES(?)"
-            if action == "mute"
-            else "DELETE FROM muted WHERE uid=?",
+            (
+                "INSERT OR IGNORE INTO muted VALUES(?)"
+                if action == "mute"
+                else "DELETE FROM muted WHERE uid=?"
+            ),
             (uid,),
         )
         action = "profile"
@@ -266,34 +276,40 @@ def accepted(db, uid, action, msg, bot):
     if action.startswith("a:"):
         return admin_page(db, uid, action, msg, typing)
     if action == "shop" or action.startswith(("item:", "stars:")):
-        if not active:
+        if action.startswith("item:") and action[5:] in PRODUCTS:
+            sku = action[5:]
+            name, offer = PRODUCTS[sku]
+            n = total(db, 0, sku)
+            links = []
+            if active and n and offer:
+                links.append(
+                    row(
+                        "FunPay ↗",
+                        "https://funpay.com/lots/offer?id=" + offer,
+                        "success",
+                    )
+                )
             return screen(
-                tr("Каталог", "Catalog"),
-                tr(
-                    "Приём заказов на паузе. По действующему заказу напишите в поддержку.",
-                    "Orders are paused. Contact support about an existing order.",
-                ),
-                row(tr("Цены и тарифы", "Prices"), "prices"),
+                name,
+                f"{review.PRICES[sku]//100} ₽  ·  {n} "
+                + tr("шт.", "left")
+                + ("\n" + tr("Заказы на паузе", "Orders paused") if not active else ""),
+                *links,
                 helpbtn,
-                home,
+                row(tr("‹ Каталог", "‹ Catalog"), "shop"),
             )
-        keys = [
-            row(
-                name
-                + ("  ·  " + tr("предзаказ", "pre-order") if k == "bundle" else ""),
-                "https://funpay.com/lots/offer?id=" + offer,
-            )
-            for k, (name, offer) in PRODUCTS.items()
-            if offer
-        ]
         return screen(
             tr("Каталог", "Catalog"),
-            tr(
-                "Цена и наличие указаны в предложении на FunPay.",
-                "See FunPay for price and availability.",
+            (
+                tr("Выберите товар", "Select an item")
+                if active
+                else tr(
+                    "Заказы на паузе. Доступен просмотр.", "Orders paused. Browse only."
+                )
             ),
-            *keys,
-            row(tr("Активация Codex · уточнить", "Ask about Codex activation"), "help"),
+            *inventory(db, "item:", user["lang"] == "ru"),
+            row(tr("Обновить", "Refresh"), "shop"),
+            helpbtn,
             home,
         )
     if action in ("privacy", "terms", "info", "prices"):
@@ -311,7 +327,15 @@ def accepted(db, uid, action, msg, bot):
     if action == "balance":
         return screen(
             tr("Баланс", "Balance"),
-            tr("Платежи в боте отключены.", "Payments are disabled."),
+            money(total(db, uid))
+            + "\n"
+            + tr(
+                "Внутренний баланс · оплата отключена",
+                "Store credit · payments disabled",
+            )
+            + "\n\n"
+            + ledger(db, uid),
+            helpbtn,
             home,
         )
     if action in ("lang", "currency"):
@@ -342,6 +366,7 @@ def accepted(db, uid, action, msg, bot):
             button(t("Приглашения", "Invites"), "ref"),
             button(t("Настройки", "Settings"), "lang"),
         ],
+        row(t("Баланс", "Balance") + "  ·  " + money(total(db, uid)), "balance"),
         row(t("Цены и тарифы", "Prices"), "prices"),
         row(t("Политика конфиденциальности", "Privacy policy"), "privacy"),
         row(t("Пользовательское соглашение", "Terms of use"), "terms"),
@@ -356,6 +381,278 @@ def accepted(db, uid, action, msg, bot):
     )
 
 
+def money(n):
+    return ("−" if n < 0 else "") + f"{abs(n)//100},{abs(n)%100:02d} ₽"
+
+
+def total(db, customer=0, sku=""):
+    return db.execute(
+        "SELECT coalesce(sum(delta),0) FROM movements WHERE customer=? AND sku=?",
+        (customer, sku),
+    ).fetchone()[0]
+
+
+def inventory(db, prefix, ru=True):
+    rows = []
+    for sku, (name, _) in PRODUCTS.items():
+        n = total(db, 0, sku)
+        label = str(n) + " шт." if ru else str(n) + " left"
+        if not n:
+            label = "нет" if ru else "sold out"
+        if not ru and sku == "activation":
+            name = "Codex activation"
+        rows.append(
+            row(
+                f"{name} · {review.PRICES[sku]//100} ₽ · {label}",
+                prefix + sku,
+                "success" if n else "danger",
+            )
+        )
+    return rows
+
+
+def ledger(db, customer=None):
+    lines = []
+    for r in db.execute(
+        """SELECT m.*,q.status FROM movements m LEFT JOIN queue q ON m.qid=q.id
+        WHERE ? IS NULL OR (m.target=? AND (m.sku='' OR q.status='sent')) ORDER BY m.id DESC LIMIT 10""",
+        (customer, customer),
+    ):
+        value = (
+            PRODUCTS[r["sku"]][0] + (f' {r["delta"]:+}' if customer is None else " × 1")
+            if r["sku"]
+            else money(r["delta"])
+        )
+        dest = f' · {r["target"]}' if r["target"] and customer is None else ""
+        state = {
+            "sent": "отправлено",
+            "queued": "в очереди",
+            "sending": "отправка",
+            "unknown": "проверить вручную",
+            "failed": "ошибка",
+        }.get(r["status"], "")
+        if customer is not None:
+            state = ""
+        lines.append(f'№{r["id"]}  {r["stamp"][5:16]}  {value}{dest} {state}')
+    return "\n".join(lines) or "—"
+
+
+def manage(db, uid, action, msg, typing):
+    import secrets
+
+    panel = row("‹ Управление", "a:panel")
+    back = row("‹ Склад", "a:m:stock")
+    text = msg.get("text", "").strip()
+    parts = action.split(":")[2:]
+    op = parts[0]
+
+    def ask(title, body):
+        waiting(db, uid, action)
+        return screen(title, body, row("Отмена", "a:panel"))
+
+    if op == "log":
+        return screen(
+            "Журнал",
+            "Последние 10 операций · UTC\n\n" + ledger(db),
+            row("Обновить", action),
+            panel,
+        )
+    if op == "stock":
+        return screen(
+            "Склад",
+            f"Всего единиц   <b>{sum(total(db,0,k) for k in PRODUCTS)}</b>\nВыберите позицию для изменения остатка.",
+            *inventory(db, "a:m:item:"),
+            panel,
+        )
+    if op == "find":
+        if not typing:
+            recent = [
+                row(f"ID {i}  ·  {money(total(db,i))}", f"a:m:user:{i}")
+                for i, in db.execute(
+                    "SELECT uid FROM users WHERE uid!=? ORDER BY joined DESC,uid DESC LIMIT 5",
+                    (uid,),
+                )
+            ]
+            waiting(db, uid, action)
+            return screen(
+                "Клиенты", "Введите Telegram ID или выберите клиента.", *recent, panel
+            )
+        if not re.fullmatch("[1-9][0-9]{0,16}", text):
+            return ask("Клиенты", "Введите числовой Telegram ID.")
+        parts = ["user", text]
+        op = "user"
+    if op == "ok":
+        p = db.execute(
+            "SELECT * FROM pending WHERE token=? AND expires>?",
+            (parts[-1], time.time()),
+        ).fetchone()
+        db.execute("DELETE FROM pending")
+        if not p:
+            return screen(
+                "Операция закрыта",
+                "Подтверждение уже использовано или устарело.",
+                panel,
+            )
+        target, sku, delta = p["target"], p["sku"], p["delta"]
+        customer = 0 if sku else target
+        before = total(db, customer, sku)
+        after = before + delta
+        if before != p["before_value"] or after < 0:
+            return screen("Отменено", "Остаток изменился. Проверьте данные.", panel)
+        qid = None
+        if target:
+            ru = (
+                db.execute("SELECT lang FROM users WHERE uid=?", (target,)).fetchone()[
+                    0
+                ]
+                == "ru"
+            )
+            if sku:
+                body = (
+                    ("<b>Ваша выдача" if ru else "<b>Delivery")
+                    + " · "
+                    + PRODUCTS[sku][0]
+                    + "</b>\n\n"
+                    + html.escape(p["payload"])
+                )
+            else:
+                body = (
+                    ("<b>Изменение баланса</b>" if ru else "<b>Balance update</b>")
+                    + "  "
+                    + money(delta)
+                    + "\n"
+                    + ("Баланс" if ru else "Balance")
+                    + "  "
+                    + money(after)
+                )
+            enqueue(db, target, body)
+            qid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        mid = db.execute(
+            "INSERT INTO movements(customer,target,sku,delta,qid) VALUES(?,?,?,?,?)",
+            (customer, target, sku, delta, qid),
+        ).lastrowid
+        return screen(
+            f"Операция №{mid}",
+            ("Остаток   " + str(after) + " шт." if sku else "Баланс   " + money(after))
+            + ("\nСообщение в очереди. Статус доступен в журнале." if target else ""),
+            row("Журнал", "a:m:log"),
+            row("Клиент", f"a:m:user:{target}") if target else back,
+            panel,
+        )
+    target = 0
+    sku = ""
+    payload = ""
+    if (
+        op in ("user", "credit", "debit", "give", "send")
+        and len(parts) >= 2
+        and re.fullmatch("[1-9][0-9]{0,16}", parts[1])
+    ):
+        target = int(parts[1])
+        if not db.execute("SELECT 1 FROM users WHERE uid=?", (target,)).fetchone():
+            return screen(
+                "Клиент не найден",
+                "Пользователь должен сначала открыть бота и нажать /start.",
+                row("Найти", "a:m:find"),
+                panel,
+            )
+    if op == "user" and target:
+        return screen(
+            f"Клиент · {target}",
+            f"Баланс   <b>{money(total(db,target))}</b>\n\nПоследние операции · UTC\n"
+            + ledger(db, target),
+            [
+                button("＋ Начислить", f"a:m:credit:{target}", "success"),
+                button("− Списать", f"a:m:debit:{target}", "danger"),
+            ],
+            row("Выдать товар", f"a:m:give:{target}", "primary"),
+            panel,
+        )
+    if op == "give" and target:
+        return screen(
+            "Ручная выдача",
+            f"Получатель   <code>{target}</code>\nС баланса ничего не спишется.",
+            *inventory(db, f"a:m:send:{target}:"),
+            panel,
+        )
+    if op in ("item", "add", "sub", "set", "send") and parts[-1] in PRODUCTS:
+        sku = parts[-1]
+        name = PRODUCTS[sku][0]
+        before = total(db, 0, sku)
+        if op == "item":
+            return screen(
+                name,
+                f"В наличии   <b>{before} шт.</b>",
+                [
+                    button("＋ Добавить", "a:m:add:" + sku, "success"),
+                    button("− Убрать", "a:m:sub:" + sku, "danger"),
+                ],
+                row("Задать количество", "a:m:set:" + sku),
+                back,
+                panel,
+            )
+        if op == "send":
+            if not target or not before:
+                return screen(name, "Выдача недоступна.", back, panel)
+            if not typing or not 0 < len(text) <= 2000:
+                return ask(
+                    name,
+                    f"Для ID {target} отправьте текст выдачи до 2000 символов. Не передавайте пароли и коды входа.",
+                )
+            payload = text
+            delta = -1
+        else:
+            title = {"set": "Новый остаток", "add": "Добавить", "sub": "Убрать"}[op]
+            if not typing or not re.fullmatch("[0-9]{1,6}", text):
+                return ask(
+                    title,
+                    f"{name} · сейчас {before} шт.\nВведите целое количество от 0 до 999999.",
+                )
+            delta = (
+                int(text) - before
+                if op == "set"
+                else int(text) * (1 if op == "add" else -1)
+            )
+        note = f"{name}\nСклад   {before} → <b>{before+delta} шт.</b>"
+    elif op in ("credit", "debit") and target:
+        title = "Начисление" if op == "credit" else "Списание"
+        if not typing or not re.fullmatch("[0-9]{1,5}([.,][0-9]{1,2})?", text):
+            return ask(title, f"ID {target} · введите сумму от 0,01 до 10 000 ₽.")
+        whole, _, fraction = text.replace(",", ".").partition(".")
+        amount = int(whole) * 100 + int(fraction.ljust(2, "0"))
+        if not 0 < amount <= review.LIMIT_KOPECKS:
+            return ask(title, "Допустимо от 0,01 до 10 000 ₽.")
+        delta = amount if op == "credit" else -amount
+        before = total(db, target)
+        note = f"{title} · {money(amount)}\nБаланс   {money(before)} → <b>{money(before+delta)}</b>"
+    else:
+        return screen("Управление", "Выберите действие заново.", panel)
+    if before + delta < 0 or not delta:
+        return screen(
+            "Без изменений",
+            "Недостаточно средств или товара либо количество не изменилось.",
+            panel,
+        )
+    token = secrets.token_hex(12)
+    db.execute(
+        "INSERT INTO pending VALUES(?,?,?,?,?,?,?)",
+        (token, target, sku, delta, before, payload, int(time.time()) + 600),
+    )
+    if target:
+        note = f"Клиент   <code>{target}</code>\n" + note
+    if payload:
+        note += "\nБез списания с баланса\n\n" + html.escape(payload)
+    return screen(
+        "Проверка",
+        note,
+        row(
+            "Выдать" if payload else "Подтвердить",
+            "a:m:ok:" + token,
+            "danger" if delta < 0 else "success",
+        ),
+        row("Отмена", "a:panel"),
+    )
+
+
 def admin_page(db, uid, action, msg, typing):
     if not admin(uid):
         raise PermissionError
@@ -364,6 +661,8 @@ def admin_page(db, uid, action, msg, typing):
     cancel = row("Отмена", "a:panel", "danger")
     inbox = row("Все обращения", "a:list:0")
     count = lambda sql, *params: db.execute(sql, params).fetchone()[0]
+    if action.startswith("a:m:"):
+        return manage(db, uid, action, msg, typing)
     if action == "a:panel":
         active = pref(db, "open") == "yes"
         stats = (
@@ -374,7 +673,11 @@ def admin_page(db, uid, action, msg, typing):
         return screen(
             "Управление",
             stats,
-            row("Входящие", "a:list:0", "primary"),
+            [
+                button("Клиенты", "a:m:find", "primary"),
+                button("Склад", "a:m:stock", "primary"),
+            ],
+            [button("Входящие", "a:list:0"), button("Журнал", "a:m:log")],
             [button("Объявление", "a:post"), button("Отчёты", "a:stats")],
             row(
                 "Приостановить заказы" if active else "Открыть каталог",
@@ -490,9 +793,11 @@ def admin_page(db, uid, action, msg, typing):
             keys.append(nav)
         return screen(
             "Поддержка",
-            "Сначала показаны обращения без ответа."
-            if results
-            else "Пока нет обращений.",
+            (
+                "Сначала показаны обращения без ответа."
+                if results
+                else "Пока нет обращений."
+            ),
             *keys,
             panel,
         )
@@ -525,6 +830,7 @@ def admin_page(db, uid, action, msg, typing):
             title,
             f"ID   <code>{t['uid']}</code>\n\n" + "\n\n".join(reversed(lines)),
             *actions,
+            row("Карточка клиента", f"a:m:user:{t['uid']}"),
             inbox,
             panel,
         )
@@ -632,6 +938,32 @@ def deliver(db, limit=12):
                 "UPDATE queue SET status=?,retry=? WHERE id=?",
                 (status, int(time.time()) + 5, r["id"]),
             )
+            if status in ("failed", "unknown"):
+                delivery = db.execute(
+                    "SELECT id,sku FROM movements WHERE qid=? AND sku!=''", (r["id"],)
+                ).fetchone()
+                if delivery:
+                    mid, sku = delivery
+                    if status == "failed":
+                        db.execute(
+                            "INSERT INTO movements(customer,target,sku,delta) VALUES(0,0,?,1)",
+                            (sku,),
+                        )
+                        note = (
+                            "Telegram отклонил сообщение. Единица возвращена на склад."
+                        )
+                    else:
+                        note = "Статус неизвестен. Проверьте вручную перед повторной выдачей."
+                    enqueue(
+                        db,
+                        recipient,
+                        f"Выдача №{mid} · ID {uid} · {PRODUCTS[sku][0]}\n{note}",
+                    )
+            if status != "queued":
+                db.execute(
+                    "UPDATE queue SET body='' WHERE id=? AND EXISTS(SELECT 1 FROM movements WHERE qid=? AND sku!='')",
+                    (r["id"], r["id"]),
+                )
             if result and r["tid"] and admin(uid):
                 db.execute(
                     "REPLACE INTO links VALUES(?,?)", (result["message_id"], r["tid"])
