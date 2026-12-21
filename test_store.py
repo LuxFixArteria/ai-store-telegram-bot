@@ -255,3 +255,33 @@ with patch.object(m, "TOKEN", "fake"), patch.object(
         assert png[16:24] == bytes.fromhex("0000006400000064")
     assert upload.call_args.kwargs["data"]["sticker_type"] == "custom_emoji"
 print("PASS: custom emoji upload payload")
+
+m.call = api
+click(U, "ru")
+for sku in m.PRODUCTS:
+    page = click(U, "item:" + sku + ":5")
+    rows = page["reply_markup"]["inline_keyboard"]
+    assert [len(r) for r in rows] == [1, 3, 5, 2, 1]
+    assert rows[0][0]["style"] == "primary" and rows[-1][0]["style"] == "success"
+    assert str(5 * review.PRICES[sku] // 100) in page["text"]
+    assert rows[1][2]["callback_data"] == "item:" + sku + ":6"
+    assert "× 1" in str(click(U, "item:" + sku + ":0"))
+assert "× 31" in str(click(U, "item:bundle:99999"))
+assert "Нет доступа" in click(U, "a:icon:balance")["text"]
+click(A, "a:icon:balance")
+m.handle(
+    db,
+    {
+        "update_id": next(ids),
+        "message": {
+            "from": {"id": A},
+            "chat": {"id": A, "type": "private"},
+            "text": "x",
+            "entities": [{"type": "custom_emoji", "custom_emoji_id": "123456789"}],
+        },
+    },
+    "bot",
+)
+assert "123456789" in str(click(U, "home")["reply_markup"])
+assert "123456789" in str(click(U, "item:plus")["reply_markup"])
+print("PASS: quantity layout, price preview, menu emoji")

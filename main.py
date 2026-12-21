@@ -279,35 +279,56 @@ def accepted(db, uid, action, msg, bot):
         return admin_page(db, uid, action, msg, typing)
     if action == "shop" or action.startswith(("section:", "item:", "stars:")):
         ru = user["lang"] == "ru"
-        back = row(tr("‹ Все разделы", "‹ All sections"), "shop")
+        back = row(tr("‹ Все разделы", "‹ All sections"), "shop", "success")
         key = action.partition(":")[2]
-        if action.startswith("item:") and key in PRODUCTS:
-            name, group = PRODUCTS[key]
-            if key == "activation" and not ru:
+        sku, _, raw_qty = key.partition(":")
+        if action.startswith("item:") and sku in PRODUCTS:
+            name, group = PRODUCTS[sku]
+            if sku == "activation" and not ru:
                 name = "Codex activation"
-            n = total(db, 0, key)
-            note = (
-                tr("Стоимость", "Price") + f"    <b>{review.PRICES[key]//100} ₽</b>\n"
+            n = total(db, 0, sku)
+            unit = review.check_amount(review.PRICES[sku])
+            cap = review.LIMIT_KOPECKS // unit
+            qty = (
+                min(cap, max(1, int(raw_qty)))
+                if re.fullmatch("[0-9]{1,6}", raw_qty)
+                else 1
             )
-            note += (
-                tr("В наличии", "Available") + f"    <b>{n}</b>"
+
+            def pick(value):
+                return f"item:{sku}:{min(cap,max(1,value))}"
+
+            price = money(unit * qty).replace(",00 ₽", " ₽")
+            available = (
+                tr("В наличии", "Available") + f" · {n}"
                 if n
                 else tr("Нет в наличии", "Sold out")
             )
-            note += "\n\n" + tr(
-                "Оплата пока недоступна.", "Payment is currently unavailable."
+            if n and qty > n:
+                available = tr("Доступно только", "Only available") + f" · {n}"
+            note = f"<b>{price}</b>   ·   {qty} × {unit//100} ₽\n{available}\n\n" + tr(
+                "Расчёт без бронирования. Оплата отключена.",
+                "Estimate only. No reservation or payment.",
             )
             return screen(
                 name,
                 note,
-                row(
-                    tr("Оплата · Platega", "Payment · Platega"), "pay:" + key, "primary"
-                ),
+                row(tr("Оплата", "Payment") + f" · {price}", "pay:" + sku, "primary"),
                 [
-                    button("‹ " + GROUPS[group], "section:" + group),
+                    button("−", pick(qty - 1)),
+                    button(f"× {qty}", pick(qty)),
+                    button("＋", pick(qty + 1)),
+                ],
+                [button(str(i), pick(i)) for i in (1, 2, 5, 10, 20) if i <= cap],
+                [
+                    button(tr("Баланс", "Balance"), "balance"),
                     button(tr("Поддержка", "Support"), "help"),
                 ],
-                home,
+                row(
+                    tr("‹ К категории", "‹ Category") + " · " + GROUPS[group],
+                    "section:" + group,
+                    "success",
+                ),
             )
         if action.startswith("section:") and key in GROUPS:
             return screen(
@@ -417,8 +438,10 @@ def accepted(db, uid, action, msg, bot):
             button(t("Баланс", "Balance") + " · " + money(total(db, uid)), "balance"),
             button(t("Цены и тарифы", "Prices"), "prices"),
         ],
-        row(t("Политика конфиденциальности", "Privacy policy"), "privacy"),
-        row(t("Пользовательское соглашение", "Terms of use"), "terms"),
+        [
+            button(t("Конфиденциальность", "Privacy"), "privacy"),
+            button(t("Соглашение", "Terms"), "terms"),
+        ],
     ]
     if review.REVIEW:
         status += " · Platega test"
@@ -714,12 +737,40 @@ def admin_page(db, uid, action, msg, typing):
     count = lambda sql, *params: db.execute(sql, params).fetchone()[0]
     if action.startswith("a:m:"):
         return manage(db, uid, action, msg, typing)
+    if action.startswith("a:icon:"):
+        target = action.split(":")[-1]
+        if target not in ICONS:
+            return screen("Значки", "Выберите кнопку.", panel)
+        ids = [
+            e.get("custom_emoji_id")
+            for e in msg.get("entities", [])
+            if e.get("type") == "custom_emoji"
+        ]
+        if not typing or len(ids) != 1 or not re.fullmatch("[0-9]{1,20}", str(ids[0])):
+            waiting(db, uid, action)
+            return screen(
+                ICONS[target],
+                "Отправьте одно кастомное эмодзи. Бот сам получит его ID.",
+                row("Отмена", "a:icons"),
+            )
+        put(db, "icon:" + target, str(ids[0]))
+        put(db, "logos", "on")
+        return screen(
+            "Предпросмотр",
+            "Значок сохранён.",
+            row(ICONS[target], "iconpreview:" + target, "primary"),
+            row("‹ Значки", "a:icons"),
+        )
     if action == "a:icons":
         return screen(
             "Логотипы",
             "Создать или подключить набор ChatGPT и Codex от имени владельца бота? Для показа нужен доступ к кастомным эмодзи.",
             row("Подключить набор", "a:install", "primary"),
-            row("Выключить значки", "a:plain"),
+            *[
+                [button(ICONS[k], "a:icon:" + k) for k in list(ICONS)[i : i + 2]]
+                for i in range(0, len(ICONS), 2)
+            ],
+            row("Выключить значки", "a:plain", "danger"),
             panel,
         )
     if action == "a:plain":
@@ -1098,6 +1149,19 @@ def install_icons(bot, uid):
     return {k: x["custom_emoji_id"] for k, x in zip(GROUPS, pack["stickers"])}
 
 
+ICONS = {
+    **GROUPS,
+    "shop": "Все товары",
+    "balance": "Баланс",
+    "profile": "Профиль",
+    "help": "Поддержка",
+    "prices": "Цены",
+    "pay": "Оплата",
+    "lang": "Настройки",
+    "ref": "Приглашения",
+}
+
+
 def decorate(db, keys):
     if pref(db, "logos") != "on":
         return
@@ -1105,7 +1169,13 @@ def decorate(db, keys):
         for b in line:
             data = b.get("callback_data", "")
             sku = data.split(":")[-1]
-            if data.startswith("section:"):
+            if data in ICONS:
+                group = data
+            elif data.startswith(("iconpreview:", "a:icon:")):
+                group = sku
+            elif data.startswith("pay:"):
+                group = "pay"
+            elif data.startswith("section:"):
                 group = sku
             elif (
                 data.startswith(("item:", "a:m:item:", "a:m:send:")) and sku in PRODUCTS
@@ -1113,7 +1183,7 @@ def decorate(db, keys):
                 group = PRODUCTS[sku][1]
             else:
                 continue
-            if group in GROUPS and pref(db, "icon:" + group):
+            if group in ICONS and pref(db, "icon:" + group):
                 b["icon_custom_emoji_id"] = pref(db, "icon:" + group)
 
 
@@ -1133,6 +1203,13 @@ def handle(db, u, bot):
     if not uid or chat.get("type") != "private" or uid != chat.get("id"):
         return
     data = cb.get("data", "")
+    if data.startswith("iconpreview:") and admin(uid):
+        call(
+            "answerCallbackQuery",
+            callback_query_id=cb["id"],
+            text="Предпросмотр значка",
+        )
+        return
     if data.startswith(("pay:", "stars:")):
         lang = db.execute("SELECT lang FROM users WHERE uid=?", (uid,)).fetchone()
         alert = (
@@ -1207,7 +1284,11 @@ def handle(db, u, bot):
         for line in keys:
             for b in line:
                 b.pop("icon_custom_emoji_id", None)
-        if data == "a:install":
+        if data == "a:install" or any(
+            b.get("callback_data", "").startswith("iconpreview:")
+            for line in keys
+            for b in line
+        ):
             args["text"] = (
                 "Telegram не разрешил показ значков. Проверьте Premium владельца."
             )
@@ -1226,7 +1307,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v2 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v3 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(
