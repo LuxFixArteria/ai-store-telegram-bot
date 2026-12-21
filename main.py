@@ -11,6 +11,8 @@ import sqlite3
 import time
 import requests
 import review
+import menu_ui as ui
+from menu_ui import button, row
 
 BRAND = html.escape(os.getenv("STORE_NAME", "Falling Soul Shop")[:60])
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TOKEN")
@@ -74,20 +76,12 @@ def owner(db):
     return value if admin(value) else None
 
 
-def button(text, target, style=None):
-    key = "url" if target.startswith("https://") else "callback_data"
-    b = {"text": text, key: target}
-    if style:
-        b["style"] = style
-    return b
-
-
-def row(text, target, style=None):
-    return [button(text, target, style)]
-
-
 def screen(title, note, *rows):
-    return f"<b>{BRAND}</b>  /  {html.escape(title)}\n\n{note}", list(rows)
+    return (
+        f"<b>{BRAND}</b> → <b>{html.escape(title)}</b>"
+        + ("\n\n" + note if note else ""),
+        list(rows),
+    )
 
 
 def waiting(db, uid, action):
@@ -130,9 +124,8 @@ def accepted(db, uid, action, msg, bot):
     def tr(ru, en):
         return ru if user["lang"] == "ru" else en
 
-    home = row(tr("Главное меню", "Home"), "home")
+    home = row(tr("Назад · Меню", "Back · Menu"), "home")
     cancel = row(tr("Отмена", "Cancel"), "home")
-    panel = row("Админ-панель", "a:panel")
     helpbtn = row(tr("Написать в поддержку", "Contact support"), "help", "primary")
     active = pref(db, "open") == "yes"
     draft = db.execute(
@@ -201,8 +194,18 @@ def accepted(db, uid, action, msg, bot):
         return screen(
             tr("Профиль", "Profile"),
             f"ID   <code>{uid}</code>\n{tr('С нами с', 'Joined')}   {user['joined']}\n{tr('Валюта', 'Currency')}   {user['currency']}",
-            [button("Русский", "ru"), button("English", "en")],
-            [button("₽", "RUB"), button("USDT", "USDT")],
+            [
+                button("Русский", "ru", "success" if user["lang"] == "ru" else None),
+                button("English", "en", "success" if user["lang"] == "en" else None),
+            ],
+            [
+                button(
+                    "RUB · ₽", "RUB", "success" if user["currency"] == "RUB" else None
+                ),
+                button(
+                    "USDT", "USDT", "success" if user["currency"] == "USDT" else None
+                ),
+            ],
             switch,
             home,
         )
@@ -277,12 +280,13 @@ def accepted(db, uid, action, msg, bot):
         )
     if action.startswith("a:"):
         return admin_page(db, uid, action, msg, typing)
-    if action == "shop" or action.startswith(("section:", "item:", "stars:")):
+    if action == "shop" or action.startswith(
+        ("section:", "item:", "stars:", "qty:", "details:")
+    ):
         ru = user["lang"] == "ru"
-        back = row(tr("‹ Все разделы", "‹ All sections"), "shop", "success")
         key = action.partition(":")[2]
         sku, _, raw_qty = key.partition(":")
-        if action.startswith("item:") and sku in PRODUCTS:
+        if action.startswith(("item:", "qty:", "details:")) and sku in PRODUCTS:
             name, group = PRODUCTS[sku]
             if sku == "activation" and not ru:
                 name = "Codex activation"
@@ -298,56 +302,69 @@ def accepted(db, uid, action, msg, bot):
             def pick(value):
                 return f"item:{sku}:{min(cap,max(1,value))}"
 
-            price = money(unit * qty).replace(",00 ₽", " ₽")
-            available = (
+            price = review.rub(unit * qty)
+            catalog = tr("Каталог", "Catalog")
+            path = ui.title(catalog, GROUPS[group], name)
+            back_item = row(tr("Назад · К товару", "Back · Product"), pick(qty))
+            if action.startswith("details:"):
+                i = int(not ru)
+                return "\n\n".join(
+                    [
+                        path,
+                        review.DESCRIPTIONS[sku][i],
+                        review.WARRANTY[i],
+                        review.REFUND[i],
+                    ]
+                ), [helpbtn, back_item]
+            if action.startswith("qty:"):
+                values = sorted(
+                    {
+                        v
+                        for v in (1, 2, 5, 10, 20, qty - 1, qty, qty + 1)
+                        if 1 <= v <= cap
+                    }
+                )
+                return path + " → " + ui.title(tr("Количество", "Quantity")), [
+                    *[
+                        row(
+                            f"{v} " + tr("шт.", "units") + " · " + review.rub(v * unit),
+                            pick(v),
+                            "success" if v <= n else "danger",
+                        )
+                        for v in values
+                    ],
+                    back_item,
+                ]
+            stock = (
                 tr("В наличии", "Available") + f" · {n}"
                 if n
                 else tr("Нет в наличии", "Sold out")
             )
-            if n and qty > n:
-                available = tr("Доступно только", "Only available") + f" · {n}"
-            i = 0 if ru else 1
-            note = (
-                f"{review.DESCRIPTIONS[sku][i]}\n\n"
-                f"<blockquote><b>{price}</b>   ·   {qty} × {review.rub(unit)}\n{available}</blockquote>\n"
-                f"<b>{review.WARRANTY[i]}</b>\n{review.REFUND[i]}\n\n"
-                + tr(
-                    "Расчёт без бронирования. Оплата отключена.",
-                    "Estimate only. No reservation or payment.",
-                )
-            )
-            return screen(
-                name,
-                note,
-                row(tr("Оплата", "Payment") + f" · {price}", "pay:" + sku, "primary"),
-                [
-                    button("−", pick(qty - 1)),
-                    button(f"× {qty}", pick(qty)),
-                    button("＋", pick(qty + 1)),
-                ],
-                [button(str(i), pick(i)) for i in (1, 2, 5, 10, 20) if i <= cap],
-                [
-                    button(tr("Баланс", "Balance"), "balance"),
-                    button(tr("Поддержка", "Support"), "help"),
-                ],
+            return path, [
                 row(
-                    tr("‹ К категории", "‹ Category") + " · " + GROUPS[group],
-                    "section:" + group,
-                    "success",
+                    tr("Оплата недоступна", "Payment disabled") + " · " + price,
+                    "pay:" + sku,
+                    "danger",
                 ),
-            )
+                row(
+                    tr("Количество", "Quantity") + f" · {qty} × {review.rub(unit)}",
+                    f"qty:{sku}:{qty}",
+                    "primary",
+                ),
+                row(
+                    tr("О товаре", "Details") + " · " + stock,
+                    f"details:{sku}:{qty}",
+                    "success" if n >= qty else "danger",
+                ),
+                row(tr("Баланс", "Balance") + " · " + money(total(db, uid)), "balance"),
+                row(tr("Поддержка", "Support"), "help"),
+                row(tr("Назад", "Back") + " · " + GROUPS[group], "section:" + group),
+            ]
         if action.startswith("section:") and key in GROUPS:
-            return screen(
-                GROUPS[key],
-                (
-                    tr("Подписки и комплекты", "Subscriptions and bundles")
-                    if key == "chatgpt"
-                    else tr("Услуги активации", "Activation services")
-                ),
+            return ui.title(tr("Каталог", "Catalog"), GROUPS[key]), [
                 *inventory(db, "item:", ru, key),
-                back,
-                home,
-            )
+                row(tr("Назад · Каталог", "Back · Catalog"), "shop"),
+            ]
         rows = []
         for group, name in GROUPS.items():
             n = sum(total(db, 0, k) for k, (_, g) in PRODUCTS.items() if g == group)
@@ -363,8 +380,7 @@ def accepted(db, uid, action, msg, bot):
             )
         return screen(
             tr("Каталог", "Catalog"),
-            tr("Выберите раздел", "Choose a section")
-            + ("\n" + tr("Заказы на паузе", "Orders paused") if not active else ""),
+            "" if active else tr("Заказы на паузе", "Orders paused"),
             *rows,
             [
                 button(tr("Все цены", "Prices"), "prices"),
@@ -396,7 +412,7 @@ def accepted(db, uid, action, msg, bot):
             nav.append(
                 row(
                     (
-                        tr("‹ Разделы 1–5", "‹ Sections 1–5")
+                        tr("Разделы 1–5", "Sections 1–5")
                         if page
                         else tr("Разделы 6–10 ›", "Sections 6–10 ›")
                     ),
@@ -423,8 +439,18 @@ def accepted(db, uid, action, msg, bot):
         return screen(
             tr("Настройки", "Settings"),
             tr("Выберите язык или валюту.", "Select language or currency."),
-            [button("Русский", "ru"), button("English", "en")],
-            [button("₽", "RUB"), button("USDT", "USDT")],
+            [
+                button("Русский", "ru", "success" if user["lang"] == "ru" else None),
+                button("English", "en", "success" if user["lang"] == "en" else None),
+            ],
+            [
+                button(
+                    "RUB · ₽", "RUB", "success" if user["currency"] == "RUB" else None
+                ),
+                button(
+                    "USDT", "USDT", "success" if user["currency"] == "USDT" else None
+                ),
+            ],
             home,
         )
     ru = db.execute("SELECT lang FROM users WHERE uid=?", (uid,)).fetchone()[0] == "ru"
@@ -432,50 +458,27 @@ def accepted(db, uid, action, msg, bot):
     def t(r, e):
         return r if ru else e
 
-    status = (
-        t("Каталог открыт", "Catalog open")
-        if active
-        else t("Заказы на паузе", "Orders paused")
-    )
     keys = [
-        row(t("Все товары", "All products"), "shop", "primary"),
-        [
-            button(
-                name,
-                "section:" + group,
-                (
-                    "success"
-                    if any(
-                        total(db, 0, k) for k, (_, g) in PRODUCTS.items() if g == group
-                    )
-                    else "danger"
-                ),
-            )
-            for group, name in GROUPS.items()
-        ],
-        [
-            button(t("Профиль", "Profile"), "profile"),
-            button(t("Поддержка", "Support"), "help"),
-        ],
-        [
-            button(t("Приглашения", "Invites"), "ref"),
-            button(t("Настройки", "Settings"), "lang"),
-        ],
-        [
-            button(t("История баланса", "Balance history"), "balance"),
-            button(t("Цены и тарифы", "Prices"), "prices"),
-        ],
-        [
-            button(t("Конфиденциальность", "Privacy"), "privacy"),
-            button(t("Соглашение", "Terms"), "terms"),
-        ],
+        row(
+            t("Каталог", "Catalog") + " · " + t("Нейросети", "AI tools"),
+            "shop",
+            "primary",
+        ),
+        row(t("Профиль", "Profile"), "profile", "success"),
+        row(t("Баланс", "Balance") + " · " + money(total(db, uid)), "balance"),
+        row(t("Цены и тарифы", "Prices"), "prices"),
+        row(t("Поддержка", "Support"), "help", "success"),
+        row(t("Приглашения", "Invites"), "ref"),
+        row(t("Настройки", "Settings"), "lang"),
+        row(t("Политика конфиденциальности", "Privacy policy"), "privacy"),
+        row(t("Пользовательское соглашение", "Terms of use"), "terms"),
     ]
-    if review.REVIEW:
-        status += " · Platega test"
     if admin(uid):
-        keys.append(panel)
+        keys.append(row("Управление", "a:panel", "primary"))
     return (
-        f"<b>{BRAND}</b>   ✦   {t('Нейросети и подписки','AI tools and subscriptions')}\n\n<blockquote>{t('Баланс','Balance')}   <b>{money(total(db,uid))}</b>\n{status}</blockquote>\n{t('Выберите раздел или откройте все товары.','Select a category or browse all products.')}",
+        f"<b>{BRAND}</b> → "
+        + ui.title(t("Меню", "Menu"))
+        + (" · Platega test" if review.REVIEW else ""),
         keys,
     )
 
@@ -548,8 +551,8 @@ def ledger(db, customer=None):
 def manage(db, uid, action, msg, typing):
     import secrets
 
-    panel = row("‹ Управление", "a:panel")
-    back = row("‹ Склад", "a:m:stock")
+    panel = row("Назад · Управление", "a:panel")
+    back = row("Назад · Склад", "a:m:stock")
     text = msg.get("text", "").strip()
     parts = action.split(":")[2:]
     op = parts[0]
@@ -637,7 +640,6 @@ def manage(db, uid, action, msg, typing):
                 "Цена сохранена · " + review.rub(amount),
                 row("Открыть карточку", "item:" + sku, "primary"),
                 back,
-                panel,
             )
         customer = 0 if sku else target
         before = total(db, customer, sku)
@@ -681,7 +683,11 @@ def manage(db, uid, action, msg, typing):
             ("Остаток   " + str(after) + " шт." if sku else "Баланс   " + money(after))
             + ("\nСообщение в очереди. Статус доступен в журнале." if target else ""),
             row("Журнал", "a:m:log"),
-            row("Клиент", f"a:m:user:{target}") if target else back,
+            (
+                row("Клиент", f"a:m:user:{target}")
+                if target
+                else row("Склад", "a:m:stock")
+            ),
             panel,
         )
     target = 0
@@ -734,11 +740,10 @@ def manage(db, uid, action, msg, typing):
                 ],
                 row("Задать количество", "a:m:set:" + sku),
                 back,
-                panel,
             )
         if op == "send":
             if not target or not before:
-                return screen(name, "Выдача недоступна.", back, panel)
+                return screen(name, "Выдача недоступна.", back)
             if not typing or not 0 < len(text) <= 2000:
                 return ask(
                     name,
@@ -802,9 +807,9 @@ def manage(db, uid, action, msg, typing):
 def admin_page(db, uid, action, msg, typing):
     if not admin(uid):
         raise PermissionError
-    panel = row("Админ-панель", "a:panel")
-    home = row("Главное меню", "home")
-    cancel = row("Отмена", "a:panel", "danger")
+    panel = row("Назад · Управление", "a:panel")
+    home = row("Назад · Меню", "home")
+    cancel = row("Отмена", "a:panel")
     inbox = row("Все обращения", "a:list:0")
     count = lambda sql, *params: db.execute(sql, params).fetchone()[0]
     if action.startswith("a:m:"):
@@ -831,7 +836,7 @@ def admin_page(db, uid, action, msg, typing):
             "Предпросмотр",
             "Значок сохранён.",
             row(ICONS[target], "iconpreview:" + target, "primary"),
-            row("‹ Значки", "a:icons"),
+            row("Назад · Значки", "a:icons"),
         )
     if action == "a:icons":
         return screen(
@@ -850,21 +855,22 @@ def admin_page(db, uid, action, msg, typing):
         return screen("Логотипы", "Значки выключены.", panel)
     if action == "a:panel":
         active = pref(db, "open") == "yes"
-        stats = (
-            f"Пользователи   <b>{count('SELECT count(*) FROM users')}</b>\n"
-            f"Ждут ответа   <b>{count('SELECT count(*) FROM tickets WHERE status=?', 'open')}</b>\n"
-            f"В очереди   <b>{count('SELECT count(*) FROM queue WHERE status=?', 'queued')}</b>"
-        )
+        clients = count("SELECT count(*) FROM users")
+        tickets = count("SELECT count(*) FROM tickets WHERE status='open'")
+        queued = count("SELECT count(*) FROM queue WHERE status='queued'")
         return screen(
             "Управление",
-            stats,
+            "",
             [
-                button("Клиенты", "a:m:find", "primary"),
+                button(f"Клиенты · {clients}", "a:m:find", "primary"),
                 button("Склад", "a:m:stock", "primary"),
             ],
-            [button("Входящие", "a:list:0"), button("Журнал", "a:m:log")],
+            [button(f"Входящие · {tickets}", "a:list:0"), button("Журнал", "a:m:log")],
             row("Логотипы каталога", "a:icons"),
-            [button("Объявление", "a:post"), button("Отчёты", "a:stats")],
+            [
+                button("Объявление", "a:post"),
+                button(f"Отчёты · В очереди · {queued}", "a:stats"),
+            ],
             row(
                 "Приостановить заказы" if active else "Открыть каталог",
                 "a:pause" if active else "a:enable",
@@ -927,7 +933,7 @@ def admin_page(db, uid, action, msg, typing):
             "Предпросмотр",
             html.escape(body) + f"\n\nПолучателей: <b>{n}</b>",
             row("Отправить всем · " + str(n), f"a:send:{aid}", "success"),
-            row("Отмена", f"a:cancel:{aid}", "danger"),
+            row("Отмена", f"a:cancel:{aid}"),
         )
     m = re.fullmatch(r"a:(send|cancel|list|view|reply|close):(\d{1,15})", action)
     if not m:
@@ -972,7 +978,7 @@ def admin_page(db, uid, action, msg, typing):
         ]
         nav = []
         if num:
-            nav.append(button("Назад", f"a:list:{max(0, num - 6)}"))
+            nav.append(button("Предыдущая страница", f"a:list:{max(0, num - 6)}"))
         if len(results) > 6:
             nav.append(button("Далее", f"a:list:{num + 6}"))
         if nav:
@@ -1102,7 +1108,7 @@ def deliver(db, limit=12):
                     if admin(uid)
                     else [row("Поддержка / Support", "help", "primary")]
                 )
-                args["reply_markup"] = {"inline_keyboard": keys}
+                args["reply_markup"] = ui.keyboard(*(b for line in keys for b in line))
             try:
                 if r["photo"]:
                     result = call(
@@ -1231,17 +1237,34 @@ ICONS = {
     "pay": "Оплата",
     "lang": "Настройки",
     "ref": "Приглашения",
+    "terms": "Соглашение",
+    "privacy": "Конфиденциальность",
+    "back": "Назад",
+    "admin": "Управление",
+    "quantity": "Количество",
+    "details": "Описание",
 }
 
 
 def decorate(db, keys):
-    if pref(db, "logos") != "on":
+    if pref(db, "logos", "on") != "on":
         return
     for line in keys:
         for b in line:
             data = b.get("callback_data", "")
             sku = data.split(":")[-1]
-            if data in ICONS:
+            if (
+                b["text"].startswith(("Назад", "Back", "‹ ", "Отмена", "Cancel"))
+                or data == "home"
+            ):
+                group = "back"
+            elif data == "a:panel":
+                group = "admin"
+            elif data.startswith("qty:"):
+                group = "quantity"
+            elif data.startswith("details:"):
+                group = "details"
+            elif data in ICONS:
                 group = data
             elif data.startswith(("iconpreview:", "a:icon:")):
                 group = sku
@@ -1255,8 +1278,9 @@ def decorate(db, keys):
                 group = PRODUCTS[sku][1]
             else:
                 continue
-            if group in ICONS and pref(db, "icon:" + group):
-                b["icon_custom_emoji_id"] = pref(db, "icon:" + group)
+            icon = pref(db, "icon:" + group, ui.ICON_IDS.get(group, ""))
+            if group in ICONS and re.fullmatch("[0-9]{1,20}", icon):
+                b["icon_custom_emoji_id"] = icon
 
 
 def handle(db, u, bot):
@@ -1321,33 +1345,19 @@ def handle(db, u, bot):
                 "Логотипы",
                 "Набор подключён. Проверьте кнопки.",
                 *[row(v, "section:" + k) for k, v in GROUPS.items()],
-                row("Управление", "a:panel"),
+                row("Назад · Управление", "a:panel"),
             )
         except (APIError, requests.RequestException, OSError, ValueError, KeyError):
             body, keys = screen(
                 "Логотипы",
                 "Не удалось подключить набор. Проверьте доступ и повторите позже.",
-                row("Управление", "a:panel"),
+                row("Назад · Управление", "a:panel"),
             )
     decorate(db, keys)
-    args = dict(
-        chat_id=uid,
-        text=body,
-        parse_mode="HTML",
-        reply_markup={"inline_keyboard": keys},
-        link_preview_options={"is_disabled": True},
-    )
-    if (
-        cb
-        and not msg.get("photo")
-        and not cb.get("data", "").startswith(("a:reply:", "a:view:", "help"))
-    ):
-        method = "editMessageText"
-        args["message_id"] = msg["message_id"]
-    else:
-        method = "sendMessage"
+    markup = ui.keyboard(*(b for line in keys for b in line))
+    message = msg if cb else None
     try:
-        call(method, **args)
+        ui.render(call, uid, body, markup, message)
     except APIError as exc:
         if exc.args[0] != 400 or not any(
             "icon_custom_emoji_id" in b for line in keys for b in line
@@ -1361,10 +1371,8 @@ def handle(db, u, bot):
             for line in keys
             for b in line
         ):
-            args["text"] = (
-                "Telegram не разрешил показ значков. Проверьте Premium владельца."
-            )
-        call(method, **args)
+            body = "Telegram не разрешил показ значков. Проверьте Premium владельца."
+        ui.render(call, uid, body, markup, message)
         with db:
             put(db, "logos", "off")
 
@@ -1379,7 +1387,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v5 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v6 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(

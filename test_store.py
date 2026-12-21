@@ -118,7 +118,7 @@ drain()
 assert num("select count(*) from queue where aid=2 and status='sent'") == 1
 assert log[-1][1]["chat_id"] == U
 assert "принято: 1" in click(A, "a:stats")["text"]
-assert "AI tools" in click(U, "en")["text"]
+assert "AI tools" in str(click(U, "en"))
 assert "No" not in click(U, "profile")["text"]
 print(
     "PASS: access, support, photos, delayed admin start, replies, deduplication, pause, referrals, broadcasts, languages"
@@ -261,12 +261,12 @@ click(U, "ru")
 for sku in m.PRODUCTS:
     page = click(U, "item:" + sku + ":5")
     rows = page["reply_markup"]["inline_keyboard"]
-    assert [len(r) for r in rows] == [1, 3, 5, 2, 1]
-    assert rows[0][0]["style"] == "primary" and rows[-1][0]["style"] == "success"
-    assert str(5 * review.PRICES[sku] // 100) in page["text"]
-    assert rows[1][2]["callback_data"] == "item:" + sku + ":6"
-    assert "× 1" in str(click(U, "item:" + sku + ":0"))
-assert "× 31" in str(click(U, "item:bundle:99999"))
+    assert all(len(r) == 1 for r in rows)
+    assert rows[0][0]["style"] == "danger" and "style" not in rows[-1][0]
+    assert str(5 * review.PRICES[sku] // 100) in rows[0][0]["text"]
+    assert "item:" + sku + ":6" in str(click(U, rows[1][0]["callback_data"]))
+    assert "1 ×" in str(click(U, "item:" + sku + ":0"))
+assert "31 ×" in str(click(U, "item:bundle:99999"))
 assert "Нет доступа" in click(U, "a:icon:balance")["text"]
 click(A, "a:icon:balance")
 m.handle(
@@ -288,7 +288,7 @@ print("PASS: quantity layout, price preview, menu emoji")
 
 click(U, "ru")
 for sku in m.PRODUCTS:
-    card = click(U, "item:" + sku)["text"]
+    card = click(U, "details:" + sku)["text"]
     assert (
         review.DESCRIPTIONS[sku][0] in card and "4 часа" in card and "24 часов" in card
     )
@@ -315,11 +315,61 @@ assert "Нет доступа" in click(U, "a:m:price:plus")["text"]
 for sku in m.PRODUCTS:
     assert "Изменить цену" in str(click(A, "a:m:item:" + sku))
     change("price:" + sku, "459,75")
-    assert "459,75 ₽" in click(U, "item:" + sku)["text"]
-    assert "919,50 ₽" in click(U, "item:" + sku + ":2")["text"]
+    assert "459,75 ₽" in str(click(U, "item:" + sku))
+    assert "919,50 ₽" in str(click(U, "item:" + sku + ":2"))
     assert "459,75 ₽" in click(U, "prices")["text"]
     assert "459,75 ₽" in click(U, "terms")["text"]
 click(A, "a:m:price:plus")
 assert "Допустимая" in act(A, "10000.01")["text"]
 assert m.price_list(db)["plus"] == 45975
 print("PASS: owner-only synchronized prices, fractional amounts, cap")
+
+for user, actions in [
+    (
+        U,
+        [
+            "home",
+            "shop",
+            "section:chatgpt",
+            "item:bundle",
+            "qty:plus:2",
+            "details:plus",
+            "help",
+            "prices",
+            "privacy",
+            "terms",
+            "terms:2",
+            "profile",
+            "lang",
+            "balance",
+        ],
+    ),
+    (
+        A,
+        [
+            "a:panel",
+            "a:m:stock",
+            "a:m:item:plus",
+            "a:icons",
+            "a:list:0",
+            "a:view:1",
+            "a:reply:1",
+        ],
+    ),
+]:
+    for action in actions:
+        result = click(user, action)
+        assert log[-1][0] == "editMessageText", action
+        rows = result["reply_markup"]["inline_keyboard"]
+        assert all(len(row) == 1 for row in rows), action
+        if action != "home":
+            assert "style" not in rows[-1][0], action
+        for line in rows:
+            assert "  ·" not in line[0]["text"]
+            assert "·  " not in line[0]["text"]
+assert all(
+    len(line) == 1
+    for _, args in log
+    for line in args.get("reply_markup", {}).get("inline_keyboard", [])
+)
+print("PASS: one button per row, neutral back and in-place navigation")

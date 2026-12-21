@@ -39,3 +39,26 @@ ChatGPT содержит Plus и комплект. Codex содержит акт
 
 Документы Platega подготовлены по предоставленным образцам https://telegra.ph/Politika-konfidencialnosti-08-01-83 и https://telegra.ph/Polzovatelskoe-soglashenie-08-01-39. Для обеих локализаций показывается русский текст. Соглашение разбито перед разделом 6. Пункт 2.1 задаётся в review.py. Гарантия магазина 4 часа с выдачи или завершения услуги и срок обращения по возврату 24 часа с оплаты имеют разные основания.
 Изменить цену можно в /admin → Склад → товар → Изменить цену. Цена хранится в SQLite в копейках, применяется при следующем открытии карточки, тарифов или соглашения. Уже отправленные сообщения автоматически не обновляются.
+
+## Одноколоночное меню
+
+Пример обработчика для Python и прямого HTTP Bot API. Функция call уже есть в main.py. В работающем боте обработку выполняет handle, который проверяет чат, полномочия и повторы до изменения данных.
+
+```python
+import menu_ui as ui
+
+def show_category(call, query, available):
+    message = query["message"]
+    call("answerCallbackQuery", callback_query_id=query["id"])
+    markup = ui.keyboard(
+        ui.button("ChatGPT Plus · 250 ₽", "item:plus",
+                  "success" if available else "danger",
+                  icon=ui.ICON_IDS["chatgpt"]),
+        ui.button("Поддержка", "help", "primary", icon=ui.ICON_IDS["help"]),
+        back=("Назад · Каталог", "shop"),
+    )
+    return ui.render(call, message["chat"]["id"],
+                     ui.title("Каталог", "ChatGPT"), markup, message)
+```
+
+Пример иллюстрирует раскладку. В самом магазине цены берутся из SQLite. Числовые ID можно задать переменными ICON_CHATGPT, ICON_CODEX, ICON_SHOP, ICON_BACK и другими из ICON_IDS. Настройки владельца в боте имеют приоритет. При переходе редактируется тот же текст или подпись к фотографии. Если текст не помещается в подпись, бот отправляет его целиком отдельно. Радиус задаёт клиент Telegram.
