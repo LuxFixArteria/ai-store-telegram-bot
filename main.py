@@ -287,7 +287,7 @@ def accepted(db, uid, action, msg, bot):
             if sku == "activation" and not ru:
                 name = "Codex activation"
             n = total(db, 0, sku)
-            unit = review.check_amount(review.PRICES[sku])
+            unit = price_list(db)[sku]
             cap = review.LIMIT_KOPECKS // unit
             qty = (
                 min(cap, max(1, int(raw_qty)))
@@ -309,7 +309,7 @@ def accepted(db, uid, action, msg, bot):
             i = 0 if ru else 1
             note = (
                 f"{review.DESCRIPTIONS[sku][i]}\n\n"
-                f"<blockquote><b>{price}</b>   ·   {qty} × {unit//100} ₽\n{available}</blockquote>\n"
+                f"<blockquote><b>{price}</b>   ·   {qty} × {review.rub(unit)}\n{available}</blockquote>\n"
                 f"<b>{review.WARRANTY[i]}</b>\n{review.REFUND[i]}\n\n"
                 + tr(
                     "Расчёт без бронирования. Оплата отключена.",
@@ -379,14 +379,17 @@ def accepted(db, uid, action, msg, bot):
         ru = user["lang"] == "ru"
         if action in ("prices", "info"):
             return screen(
-                tr("Цены и тарифы", "Prices"), review.prices(ru), helpbtn, home
+                tr("Цены и тарифы", "Prices"),
+                review.prices(ru, price_list(db)),
+                helpbtn,
+                home,
             )
         title = (
             tr("Политика конфиденциальности", "Privacy policy")
             if action == "privacy"
             else tr("Пользовательское соглашение", "Terms of use")
         )
-        docs = review.pages(action, bot)
+        docs = review.pages(action, bot, price_list(db))
         nav = []
         if len(docs) > 1:
             title += f" · {page+1}/{len(docs)}"
@@ -477,6 +480,13 @@ def accepted(db, uid, action, msg, bot):
     )
 
 
+def price_list(db):
+    return {
+        sku: review.check_amount(int(pref(db, "price:" + sku, default)))
+        for sku, default in review.PRICES.items()
+    }
+
+
 def money(n):
     return ("−" if n < 0 else "") + f"{abs(n)//100},{abs(n)%100:02d} ₽"
 
@@ -501,7 +511,7 @@ def inventory(db, prefix, ru=True, group=None):
             name = "Codex activation"
         rows.append(
             row(
-                f"{name} · {review.PRICES[sku]//100} ₽ · {label}",
+                f"{name} · {review.rub(price_list(db)[sku])} · {label}",
                 prefix + sku,
                 "success" if n else "danger",
             )
@@ -579,6 +589,30 @@ def manage(db, uid, action, msg, typing):
             return ask("Клиенты", "Введите числовой Telegram ID.")
         parts = ["user", text]
         op = "user"
+    if op == "price" and parts[-1] in PRODUCTS:
+        sku = parts[-1]
+        old = price_list(db)[sku]
+        title = PRODUCTS[sku][0]
+        if not typing or not re.fullmatch(r"[0-9]{1,5}([.,][0-9]{1,2})?", text):
+            return ask(
+                title,
+                f"Сейчас {review.rub(old)}. Введите новую цену от 0,01 до 10 000 ₽.",
+            )
+        whole, _, fraction = text.replace(",", ".").partition(".")
+        amount = int(whole) * 100 + int(fraction.ljust(2, "0"))
+        if not 0 < amount <= review.LIMIT_KOPECKS:
+            return ask(title, "Допустимая цена от 0,01 до 10 000 ₽.")
+        token = secrets.token_hex(12)
+        db.execute(
+            "INSERT INTO pending VALUES(?,?,?,?,?,?,?)",
+            (token, -1, sku, amount - old, old, "price", int(time.time()) + 600),
+        )
+        return screen(
+            title,
+            f"Новая цена для всех покупателей\n{review.rub(old)} → <b>{review.rub(amount)}</b>",
+            row("Сохранить цену", "a:m:ok:" + token, "success"),
+            row("Отмена", "a:m:item:" + sku),
+        )
     if op == "ok":
         p = db.execute(
             "SELECT * FROM pending WHERE token=? AND expires>?",
@@ -592,6 +626,19 @@ def manage(db, uid, action, msg, typing):
                 panel,
             )
         target, sku, delta = p["target"], p["sku"], p["delta"]
+        if target == -1 and p["payload"] == "price":
+            old = price_list(db)[sku]
+            if old != p["before_value"]:
+                return screen("Отменено", "Цена уже изменилась.", back)
+            amount = review.check_amount(old + delta)
+            put(db, "price:" + sku, str(amount))
+            return screen(
+                PRODUCTS[sku][0],
+                "Цена сохранена · " + review.rub(amount),
+                row("Открыть карточку", "item:" + sku, "primary"),
+                back,
+                panel,
+            )
         customer = 0 if sku else target
         before = total(db, customer, sku)
         after = before + delta
@@ -679,7 +726,8 @@ def manage(db, uid, action, msg, typing):
         if op == "item":
             return screen(
                 name,
-                f"В наличии   <b>{before} шт.</b>",
+                f"В наличии   <b>{before} шт.</b>   ·   {review.rub(price_list(db)[sku])}",
+                row("Изменить цену", "a:m:price:" + sku, "primary"),
                 [
                     button("＋ Добавить", "a:m:add:" + sku, "success"),
                     button("− Убрать", "a:m:sub:" + sku, "danger"),
@@ -1331,7 +1379,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v4 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v5 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(

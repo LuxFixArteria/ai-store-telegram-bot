@@ -298,7 +298,10 @@ for lang in ("ru", "en"):
         result = click(U, action)
         assert "/support" in result["text"] and len(result["text"]) < 4096
         if action == "terms":
-            assert "terms:2" in str(result) and review.DELIVERY in result["text"]
+            assert (
+                "terms:2" in str(result)
+                and review.delivery(review.PRICES) in result["text"]
+            )
         if action == "terms:2":
             assert "7.4." in result["text"] and "24 часов" in result["text"]
         assert (
@@ -306,3 +309,17 @@ for lang in ("ru", "en"):
             and "Укажите актуальную" not in result["text"]
         )
 print("PASS: warranty, descriptions, document pages and refund window")
+
+click(U, "ru")
+assert "Нет доступа" in click(U, "a:m:price:plus")["text"]
+for sku in m.PRODUCTS:
+    assert "Изменить цену" in str(click(A, "a:m:item:" + sku))
+    change("price:" + sku, "459,75")
+    assert "459,75 ₽" in click(U, "item:" + sku)["text"]
+    assert "919,50 ₽" in click(U, "item:" + sku + ":2")["text"]
+    assert "459,75 ₽" in click(U, "prices")["text"]
+    assert "459,75 ₽" in click(U, "terms")["text"]
+click(A, "a:m:price:plus")
+assert "Допустимая" in act(A, "10000.01")["text"]
+assert m.price_list(db)["plus"] == 45975
+print("PASS: owner-only synchronized prices, fractional amounts, cap")

@@ -20,19 +20,19 @@ def check_amount(kopecks):
 
 DESCRIPTIONS = {
     "plus": (
-        "Аккаунт с ChatGPT Plus для работы с текстами, файлами и идеями. Настройка Codex в эту позицию не входит.",
+        "Аккаунт с ChatGPT Plus для работы с текстами, файлами и идеями. Codex не активирован.",
         "A ChatGPT Plus account for writing, files and brainstorming. Codex setup is excluded.",
     ),
     "bundle": (
-        "Аккаунт с ChatGPT Plus и активированным Codex для работы с кодом. Разница в цене — 70 ₽ за активацию.",
-        "A ChatGPT Plus account with Codex activated for coding. The 70 ₽ difference covers activation.",
+        "Аккаунт с ChatGPT Plus и активированным Codex для работы с кодом.",
+        "A ChatGPT Plus account with Codex activated for coding.",
     ),
     "activation": (
-        "Активация Codex для уже имеющегося аккаунта. Подойдёт, если нужен только этот шаг. Новый аккаунт и подписка в стоимость не входят.",
-        "Codex activation for an existing account. A new account and subscription are excluded.",
+        "Активация Codex по номеру телефона для уже имеющегося аккаунта. Подойдёт, если нужен только этот шаг. Новый аккаунт и подписка в стоимость не входят.",
+        "Phone-based Codex activation for an existing account. A new account and subscription are excluded.",
     ),
 }
-DELIVERY = "После оплаты покупатель получает в зависимости от выбранной позиции аккаунт с ChatGPT Plus (250 ₽), аккаунт с ChatGPT Plus и активированным Codex (320 ₽) или услугу активации Codex на имеющемся аккаунте без предоставления новой подписки (70 ₽). Гарантия магазина для каждой позиции составляет 4 часа с момента выдачи товара или завершения услуги."
+DELIVERY = "После оплаты покупатель получает в зависимости от выбранной позиции аккаунт с ChatGPT Plus без активированного Codex ({plus}), аккаунт с ChatGPT Plus и активированным Codex ({bundle}) или услугу активации Codex по номеру телефона на имеющемся аккаунте без предоставления новой подписки ({activation}). Гарантия магазина для каждой позиции составляет 4 часа с момента выдачи товара или завершения услуги."
 WARRANTY = (
     "Гарантия магазина · 4 часа с выдачи товара или завершения услуги.",
     "Store warranty · 4 hours from delivery or service completion.",
@@ -43,7 +43,16 @@ REFUND = (
 )
 
 
-def prices(ru):
+def rub(n):
+    n = check_amount(n)
+    return (str(n // 100) if n % 100 == 0 else f"{n//100},{n%100:02d}") + " ₽"
+
+
+def delivery(values):
+    return DELIVERY.format(**{k: rub(v) for k, v in values.items()})
+
+
+def prices(ru, values):
     i = 0 if ru else 1
     names = [
         "ChatGPT Plus",
@@ -51,7 +60,7 @@ def prices(ru):
         "Активация Codex" if ru else "Codex activation",
     ]
     lines = [
-        f"<b>{name}   ·   {check_amount(PRICES[k])//100} ₽</b>\n{DESCRIPTIONS[k][i]}"
+        f"<b>{name}   ·   {rub(values[k])}</b>\n{DESCRIPTIONS[k][i]}"
         for k, name in zip(PRICES, names)
     ]
     lines.extend(
@@ -68,12 +77,12 @@ def prices(ru):
     return "\n\n".join(lines)
 
 
-def pages(kind, bot):
+def pages(kind, bot, values):
     if kind not in ("privacy", "terms"):
         raise ValueError
     project = os.getenv("STORE_NAME", "Falling Soul Shop")[:60] + " (@" + bot + ")"
     source = Path(__file__).with_name(kind + ".txt").read_text("utf8")
-    content = source.format(project=project, date=DATE, delivery=DELIVERY)
+    content = source.format(project=project, date=DATE, delivery=delivery(values))
     contact = f"Поддержка · @{html.escape(bot)} · /support"
     if SELLER:
         contact += "\n" + SELLER
