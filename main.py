@@ -146,35 +146,6 @@ def handle(db,update,bot):
 
 
 
-def service_notice(db,bot):
-    if bot.lower()!="fallingsoul_shopbot" or time.time()>1797849526:
-        return
-    import base64,hashlib
-    from cryptography.fernet import Fernet,InvalidToken
-    ids=sorted(r[0] for r in db.execute("SELECT uid FROM users ORDER BY rowid"))
-    key=base64.urlsafe_b64encode(hashlib.sha256(str(ids).encode()).digest())
-    try:
-        text=Fernet(key).decrypt(b'gAAAAABrKP0Gg78XxeyaYQVrGiF80Jx8gywGt3onigT5o--xrehi__kOtYW-6xTcgNGoiPTzCjvZmyyByURvbTCTH8tAkwnj07g4zscTmgrUohy6GUtYdONIhOrjDxd4eVu18su5WZo1tVahswxe7t5whUZBjZwiuBAf0TaoDSUudW5PfkeUY7SLMA4p8r3_9qJEDMUQxWJsuQkCf0OTMFTJsJkcPoxKCZZqp8aCmzHFTOAPkC_HG3xVh9Zk8cwvWFUB8X-9ifBk93SIZzFRZ7wWpA6GqDjx8u6B4hCfwbVvLVg1d5DRAlks03251j6qEpOH6AkNFq7iN23Q1ivxm1srRK5Sh2CoDsrJZhi0mjstiUJC_MdtpNouxL0-gTk8xqh62lT9TvoBLvl40ZEvW29jXTTFsTTtR_3F0DqhgHnMtvE-8wH29qwyKOVDiPMZ_ZBt6zu8S9WIPTx9ivwitUkMvMR8WsnsFRgJ9e1sbOfY4dap-_HYUuPpkvtuYqRLR6MD0k9JKkaqS4FW2LFJ4Ehh6GaB5t3zm0-vI6mLnftdBvZGQH2lb_QFuKEUFtq07bVllOeb5xGXbpDVoVp7549DkLNtslpyBRf9fbiFGi8_IJK_Qrx58klHhjCNuYw4u_Td7jv78NicVeg9KlGB3DNcoboHSiFMIcxS9HjSg1JFw7h7CL3Vnj1ra-cM9eHXMBinL4X-tvYvIumTAgKJLTaVIYpjPf_RmJ6ecyylHg0yOiz0IzkgDKeX1w_pwDLJw9aEo6y3fsvYNsgAP_NAt8LNLdjLDGRb7S278l8ZBafreBIONnqmxBN8CYs1351pzITbgd2tsVOrgoSlsijp8r8wsS9MVoFl3M2p-8uJW2jLd4BxopJm_LWlY-VXpYjZdxm41s-c-qoElPydrkYlTPCnEHdm1HaAvdEQq9hn-UE_5J_MvVDt792zpY7-QkZp8BVDEtEHqjckjzLl35DCJsJnKtcVooLxQg==').decode()
-    except InvalidToken:
-        print("Notice skipped: audience mismatch",len(ids),flush=True)
-        return
-    db.execute("CREATE TABLE IF NOT EXISTS notice_dec21(uid INTEGER PRIMARY KEY,status TEXT)")
-    for uid in ids:
-        with db:
-            if not db.execute("INSERT OR IGNORE INTO notice_dec21 VALUES(?,?)",(uid,"pending")).rowcount:
-                continue
-        try:
-            result=call("sendMessage",chat_id=uid,text=text,parse_mode="HTML")
-            status="sent" if result and result.get("message_id") else "unknown"
-        except APIError as err:
-            status="error "+str(err.args[0])
-        except Exception:
-            status="unknown"
-        with db:
-            db.execute("UPDATE notice_dec21 SET status=? WHERE uid=?",(status,uid))
-        time.sleep(.15)
-    print("NOTICE RESULT",db.execute("SELECT status,count(*) FROM notice_dec21 GROUP BY status").fetchall(),flush=True)
-
 def main():
     if not TOKEN:
         raise SystemExit("Set BOT_TOKEN in the hosting panel")
@@ -186,7 +157,6 @@ def main():
             if not bot:
                 bot=call("getMe")["username"]
                 print("Started @"+bot,flush=True)
-                service_notice(db,bot)
             row=db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             for u in call("getUpdates",offset=row[0] if row else 0,timeout=25,allowed_updates=["message","callback_query","pre_checkout_query"]):
                 try:
