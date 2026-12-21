@@ -369,8 +369,7 @@ def accepted(db, uid, action, msg, bot):
         if not active:
             path += " · " + tr("Заказы на паузе", "Orders paused")
         return path, [*inventory(db, "item:", ru), home]
-    page = 1 if action == "terms:2" else 0
-    if page:
+    if action == "terms:2":
         action = "terms"
     if action in ("privacy", "terms", "info", "prices"):
         ru = user["lang"] == "ru"
@@ -386,22 +385,7 @@ def accepted(db, uid, action, msg, bot):
             if action == "privacy"
             else tr("Пользовательское соглашение", "Terms of use")
         )
-        docs = review.pages(action, bot, price_list(db))
-        nav = []
-        if len(docs) > 1:
-            title += f" · {page+1}/{len(docs)}"
-            nav.append(
-                row(
-                    (
-                        tr("Разделы 1–5", "Sections 1–5")
-                        if page
-                        else tr("Разделы 6–10 ›", "Sections 6–10 ›")
-                    ),
-                    "terms" if page else "terms:2",
-                    "primary",
-                )
-            )
-        return screen(title, docs[page], *nav, helpbtn, home)
+        return screen(title, review.document(action, bot, price_list(db)), home)
     if action == "balance":
         return screen(
             tr("Баланс", "Balance"),
@@ -1282,6 +1266,29 @@ def decorate(db, keys):
                 b["icon_custom_emoji_id"] = icon
 
 
+def display(uid, body, markup, message):
+    if len(body) <= 4096:
+        return ui.render(call, uid, body, markup, message)
+    rich = {
+        "html": "".join("<p>" + line + "</p>" for line in body.splitlines() if line)
+    }
+    args = dict(chat_id=uid, rich_message=rich, reply_markup=markup)
+    edit = message and not message.get("photo")
+    if edit:
+        args["message_id"] = message["message_id"]
+    try:
+        return call("editMessageText" if edit else "sendRichMessage", **args)
+    except APIError as exc:
+        if exc.args[0] not in (400, 404):
+            raise
+    # Older Bot API servers only accept ordinary messages.
+    boundary = body.rfind("\n", 0, 3900)
+    if boundary < 1 or len(body) - boundary > 4096:
+        raise ValueError("Document too long")
+    ui.render(call, uid, body[:boundary], {"inline_keyboard": []}, message)
+    return ui.render(call, uid, body[boundary + 1 :], markup)
+
+
 def handle(db, u, bot):
     if "pre_checkout_query" in u:
         call(
@@ -1356,7 +1363,7 @@ def handle(db, u, bot):
     markup = ui.layout(keys)
     message = msg if cb else None
     try:
-        ui.render(call, uid, body, markup, message)
+        display(uid, body, markup, message)
     except APIError as exc:
         if exc.args[0] != 400 or not any(
             "icon_custom_emoji_id" in b for line in keys for b in line
@@ -1371,7 +1378,7 @@ def handle(db, u, bot):
             for b in line
         ):
             body = "Telegram не разрешил показ значков. Проверьте Premium владельца."
-        ui.render(call, uid, body, markup, message)
+        display(uid, body, markup, message)
         with db:
             put(db, "logos", "off")
 
@@ -1386,7 +1393,7 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v7 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v8 | payments off", flush=True)
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(

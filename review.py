@@ -77,7 +77,7 @@ def prices(ru, values):
     return "\n\n".join(lines)
 
 
-def pages(kind, bot, values):
+def document(kind, bot, values):
     if kind not in ("privacy", "terms"):
         raise ValueError
     project = os.getenv("STORE_NAME", "Falling Soul Shop")[:60] + " (@" + bot + ")"
@@ -86,15 +86,10 @@ def pages(kind, bot, values):
     contact = f"Поддержка · @{html.escape(bot)} · /support"
     if SELLER:
         contact += "\n" + SELLER
-    out = []
     lines = []
     for raw in content.splitlines():
-        if raw.startswith("6. ") and kind == "terms":
-            out.append("\n".join(lines) + "\n\n" + contact)
-            lines = []
         line = html.escape(raw)
         if re.match(r"^\d+\. ", line):
             line = "\n<b>" + line + "</b>"
         lines.append(line)
-    out.append("\n".join(lines) + "\n\n" + contact)
-    return out
+    return "\n".join(lines) + "\n\n" + contact

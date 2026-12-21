@@ -131,8 +131,11 @@ for lang in ("ru", "en"):
     for key in ["privacy", "terms", "prices", "help"]:
         assert key in str(start["reply_markup"])
     for key in ["privacy", "terms"]:
-        content = act(U, "/" + key)["text"]
-        assert review.DATE in content and len(content) < 4096 and "/support" in content
+        response = act(U, "/" + key)
+        content = (
+            response["rich_message"]["html"] if key == "terms" else response["text"]
+        )
+        assert review.DATE in content and "/support" in content
     assert all(str(n) in act(U, "/prices")["text"] for n in (250, 320, 70))
 assert review.check_amount(1000000) == 1000000
 for bad in (1000001, -1, 0, True, 1.1):
@@ -296,18 +299,16 @@ for lang in ("ru", "en"):
     click(U, lang)
     for action in ("privacy", "terms", "terms:2"):
         result = click(U, action)
-        assert "/support" in result["text"] and len(result["text"]) < 4096
-        if action == "terms":
+        content = result.get("text") or result["rich_message"]["html"]
+        assert "/support" in content and "terms:2" not in str(result["reply_markup"])
+        if action != "privacy":
             assert (
-                "terms:2" in str(result)
-                and review.delivery(review.PRICES) in result["text"]
+                review.delivery(review.PRICES) in content
+                and "7.4." in content
+                and "10.1." in content
             )
-        if action == "terms:2":
-            assert "7.4." in result["text"] and "24 часов" in result["text"]
-        assert (
-            "ваш сайт" not in result["text"]
-            and "Укажите актуальную" not in result["text"]
-        )
+            assert content.count("/support") == 1 and "24 часов" in content
+        assert "ваш сайт" not in content and "Укажите актуальную" not in content
 print("PASS: warranty, descriptions, document pages and refund window")
 
 click(U, "ru")
@@ -318,7 +319,7 @@ for sku in m.PRODUCTS:
     assert "459,75 ₽" in str(click(U, "item:" + sku))
     assert "919,50 ₽" in str(click(U, "item:" + sku + ":2"))
     assert "459,75 ₽" in click(U, "prices")["text"]
-    assert "459,75 ₽" in click(U, "terms")["text"]
+    assert "459,75 ₽" in click(U, "terms")["rich_message"]["html"]
 click(A, "a:m:price:plus")
 assert "Допустимая" in act(A, "10000.01")["text"]
 assert m.price_list(db)["plus"] == 45975
@@ -394,3 +395,17 @@ rows = click(U, "shop")["reply_markup"]["inline_keyboard"]
 assert [x[0].get("style") for x in rows] == ["danger", "success", "danger", None]
 assert rows[1][0]["text"] == "ChatGPT Plus + Codex · 459,75 ₽ · 2 шт."
 print("PASS: live price and stock rows, mixed availability")
+
+
+def legacy(method, **kwargs):
+    if "rich_message" in kwargs:
+        raise m.APIError(400)
+    return api(method, **kwargs)
+
+
+m.call = legacy
+click(U, "terms")
+assert [x[0] for x in log[-2:]] == ["editMessageText", "sendMessage"]
+assert all(len(x[1]["text"]) <= 4096 for x in log[-2:])
+assert "1.1." in log[-2][1]["text"] and "10.1." in log[-1][1]["text"]
+print("PASS: complete terms in one rich message or automatic fallback")
