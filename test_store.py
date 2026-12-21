@@ -108,3 +108,22 @@ assert "No" not in click(U, "profile")["text"]
 print(
     "PASS: access, support, photos, delayed admin start, replies, deduplication, pause, referrals, broadcasts, languages"
 )
+import review
+
+for lang in ("ru", "en"):
+    start = click(U, lang)
+    assert "Platega test" in start["text"]
+    for key in ["privacy", "terms", "prices", "help"]:
+        assert key in str(start["reply_markup"])
+    for key in ["privacy", "terms"]:
+        content = act(U, "/" + key)["text"]
+        assert review.DATE in content and len(content) < 4096 and "/support" in content
+    assert all(str(n) in act(U, "/prices")["text"] for n in (250, 320, 70))
+assert review.check_amount(1000000) == 1000000
+for bad in (1000001, -1, 0, True, 1.1):
+    try:
+        review.check_amount(bad)
+    except ValueError:
+        continue
+    raise AssertionError(bad)
+print("PASS: review documents, prices, limits")

@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 import requests
+import review
 
 BRAND = html.escape(os.getenv("STORE_NAME", "Falling Soul Shop")[:60])
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TOKEN")
@@ -144,6 +145,9 @@ def accepted(db, uid, action, msg, bot):
                 "/support": "help",
                 "/help": "help",
                 "/shop": "shop",
+                "/privacy": "privacy",
+                "/terms": "terms",
+                "/prices": "prices",
                 "/profile": "profile",
                 "/stop": "mute",
             }.get(raw.split()[0], "home")
@@ -269,6 +273,7 @@ def accepted(db, uid, action, msg, bot):
                     "Приём заказов на паузе. По действующему заказу напишите в поддержку.",
                     "Orders are paused. Contact support about an existing order.",
                 ),
+                row(tr("Цены и тарифы", "Prices"), "prices"),
                 helpbtn,
                 home,
             )
@@ -291,16 +296,18 @@ def accepted(db, uid, action, msg, bot):
             row(tr("Активация Codex · уточнить", "Ask about Codex activation"), "help"),
             home,
         )
-    if action in ("privacy", "terms", "info"):
-        return screen(
-            tr("Информация", "Information"),
-            tr(
-                "Бот хранит ID, настройки, дату регистрации, приглашения и историю обращений, включая ссылки на фото в Telegram. Обращения видит администратор. Для удаления данных напишите в поддержку. Оплата в боте отключена. Условия и сроки указаны на странице предложения.",
-                "We store ID, preferences, join date, referrals and tickets including Telegram photo references. The administrator sees tickets. Contact support to request deletion. No in-bot payments. See each offer for terms.",
-            ),
-            helpbtn,
-            home,
+    if action in ("privacy", "terms", "info", "prices"):
+        ru = user["lang"] == "ru"
+        if action in ("prices", "info"):
+            return screen(
+                tr("Цены и тарифы", "Prices"), review.prices(ru), helpbtn, home
+            )
+        title = (
+            tr("Политика конфиденциальности", "Privacy policy")
+            if action == "privacy"
+            else tr("Пользовательское соглашение", "Terms of use")
         )
+        return screen(title, review.document(action, ru, bot), helpbtn, home)
     if action == "balance":
         return screen(
             tr("Баланс", "Balance"),
@@ -335,8 +342,12 @@ def accepted(db, uid, action, msg, bot):
             button(t("Приглашения", "Invites"), "ref"),
             button(t("Настройки", "Settings"), "lang"),
         ],
-        row(t("Условия и конфиденциальность", "Terms and privacy"), "info"),
+        row(t("Цены и тарифы", "Prices"), "prices"),
+        row(t("Политика конфиденциальности", "Privacy policy"), "privacy"),
+        row(t("Пользовательское соглашение", "Terms of use"), "terms"),
     ]
+    if review.REVIEW:
+        status += " · Platega test"
     if admin(uid):
         keys.append(panel)
     return (
