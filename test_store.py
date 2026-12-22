@@ -4,6 +4,9 @@ import hashlib
 import main as m
 
 m.APP_URL = ""
+m.ui.RICH_MENU = (
+    False  # Exercise the native keyboard fallback. See test_menu.py for rich menus.
+)
 from itertools import count
 
 A, U, V = 101, 202, 303
@@ -134,7 +137,9 @@ import review
 for lang in ("ru", "en"):
     start = click(U, lang)
     assert "Platega test" in start["text"]
-    for key in ["privacy", "terms", "prices", "help"]:
+    assert "/prices" in start["text"]
+    assert "prices" in str(click(U, "profile")["reply_markup"])
+    for key in ["privacy", "terms", "help"]:
         assert key in str(start["reply_markup"])
     for key in ["privacy", "terms"]:
         response = act(U, "/" + key)
@@ -372,8 +377,8 @@ for user, actions in [
         assert log[-1][0] == "editMessageText", action
         rows = result["reply_markup"]["inline_keyboard"]
         if action == "home":
-            assert list(map(len, rows)) == [1, 2, 2, 2, 2, 1, 1]
-        elif action in ("profile", "lang", "a:panel"):
+            assert list(map(len, rows)) == [1, 2, 2, 1, 1, 1, 1]
+        elif action in ("profile", "lang", "a:panel", "a:icons", "currency"):
             assert (
                 2 in map(len, rows) and max(map(len, rows)) == 2 and len(rows[-1]) == 1
             )
@@ -386,11 +391,13 @@ for user, actions in [
             assert "·  " not in line[0]["text"]
 for who in (A, U):
     rows = click(who, "ru")["reply_markup"]["inline_keyboard"]
-    assert list(map(len, rows)) == [1, 2, 2, 2, 2, 1, 1] + ([1] if who == A else [])
-    assert rows[0][0]["text"] == "Каталог"
+    assert list(map(len, rows)) == [1, 2, 2, 1, 1, 1, 1] + ([1] if who == A else [])
+    assert rows[0][0]["text"] == "Открыть магазин" and rows[0][0]["style"] == "success"
     assert rows[5][0]["text"] == "Политика конфиденциальности"
     assert rows[6][0]["text"] == "Пользовательское соглашение"
-    assert [b["callback_data"] for b in rows[1]] == ["section:chatgpt", "section:codex"]
+    assert [b["callback_data"] for b in rows[1]] == ["profile", "help"]
+    assert [b["callback_data"] for b in rows[2]] == ["balance", "lang"]
+    assert rows[3][0]["callback_data"] == "currency"
 print("PASS: paired home shortcuts, full document labels and in-place navigation")
 
 click(U, "ru")
@@ -425,8 +432,13 @@ print("PASS: complete terms in one rich message or automatic fallback")
 
 for _, payload in log:
     for line in payload.get("reply_markup", {}).get("inline_keyboard", []):
-        assert all("style" not in b for b in line)
-print("PASS: all Telegram buttons use neutral styling")
+        for b in line:
+            if "style" in b:
+                assert b["style"] == "success" and b["text"] in (
+                    "Открыть магазин",
+                    "Open store",
+                )
+print("PASS: green storefront, neutral secondary actions")
 
 unit = confirm(click(A, "a:m:labels:bundle"))
 assert "five" in click(A, unit)["text"]

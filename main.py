@@ -1,5 +1,6 @@
 """Falling Soul Shop • private chat only, no in-bot payments."""
 
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import secrets
@@ -20,7 +21,8 @@ from menu_ui import button, row
 BRAND = html.escape(os.getenv("STORE_NAME", "Falling Soul Shop")[:60])
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TOKEN")
 DB = os.getenv("DB_PATH") or os.path.join(os.getenv("DATA_DIR") or ".", "store.sqlite3")
-APP_URL = miniapp.public_url(os.getenv("MINI_APP_URL", "").strip())
+APP_URL = miniapp.configured_url(os.environ)
+BANNER = Path(__file__).parent / "web" / "banner.jpg"
 http = requests.Session()
 OWNER_HASH = "6f262f25493e434013e14261c416e18871c1e05c328ade7e6c97f71385b44fd3"
 PRODUCTS = {
@@ -172,6 +174,7 @@ def accepted(db, uid, action, msg, bot):
         elif raw.startswith("/"):
             action = {
                 "/admin": "a:panel",
+                "/app": "a:app",
                 "/support": "help",
                 "/help": "help",
                 "/shop": "shop",
@@ -227,17 +230,10 @@ def accepted(db, uid, action, msg, bot):
             tr("Профиль", "Profile"),
             f"<blockquote>{tr('Баланс', 'Balance')}   <b>{money(total(db, uid))}</b>\nID   <code>{uid}</code></blockquote>\n{tr('С нами с', 'Joined')}   {user['joined']}\n{tr('Валюта', 'Currency')}   {user['currency']}",
             [
-                button("Русский", "ru", "success" if user["lang"] == "ru" else None),
-                button("English", "en", "success" if user["lang"] == "en" else None),
+                button(tr("Каталог", "Catalog"), "shop"),
+                button(tr("Цены и тарифы", "Prices"), "prices"),
             ],
-            [
-                button(
-                    "RUB · ₽", "RUB", "success" if user["currency"] == "RUB" else None
-                ),
-                button(
-                    "USDT", "USDT", "success" if user["currency"] == "USDT" else None
-                ),
-            ],
+            [button(tr("Язык", "Language"), "lang"), button("₽ / USDT", "currency")],
             switch,
             home,
         )
@@ -437,80 +433,52 @@ def accepted(db, uid, action, msg, bot):
             helpbtn,
             home,
         )
-    if action in ("lang", "currency"):
+    if action == "lang":
         return paired(
-            tr("Настройки", "Settings"),
-            tr("Язык и валюта", "Language and currency")
-            + "   ·   <b>"
-            + user["lang"].upper()
-            + "   /   "
-            + user["currency"]
-            + "</b>",
-            [
-                button("Русский", "ru", "success" if user["lang"] == "ru" else None),
-                button("English", "en", "success" if user["lang"] == "en" else None),
-            ],
-            [
-                button(
-                    "RUB · ₽", "RUB", "success" if user["currency"] == "RUB" else None
-                ),
-                button(
-                    "USDT", "USDT", "success" if user["currency"] == "USDT" else None
-                ),
-            ],
+            tr("Язык", "Language"),
+            tr("Выбран русский", "English selected"),
+            [button("Русский", "ru"), button("English", "en")],
             home,
         )
+    if action == "currency":
+        return paired(
+            tr("Валюта", "Currency"),
+            tr("Выбрано", "Selected")
+            + " · <b>"
+            + user["currency"]
+            + "</b>\n"
+            + tr(
+                "Цены каталога и баланс указаны в рублях. Конвертация отключена.",
+                "Catalog prices and balance are in RUB. Conversion is disabled.",
+            ),
+            [button("RUB · ₽", "RUB"), button("USDT", "USDT")],
+            home,
+        )
+
     ru = db.execute("SELECT lang FROM users WHERE uid=?", (uid,)).fetchone()[0] == "ru"
 
     def t(r, e):
         return r if ru else e
 
-    categories = []
-    for group, name in GROUPS.items():
-        stock = sum(total(db, 0, k) for k, (_, g) in PRODUCTS.items() if g == group)
-        categories.append(
-            button(
-                f"{name} · {stock} " + t("шт.", "left"),
-                "section:" + group,
-                "success" if stock else "danger",
-            )
-        )
     keys = ui.Grid(
         [
-            row(t("Каталог", "Catalog"), "shop", "primary"),
-            categories,
+            [ui.storefront(t("Открыть магазин", "Open store"), APP_URL)],
             [
                 button(t("Профиль", "Profile"), "profile"),
-                button(t("Поддержка", "Support"), "help"),
+                button(t("Помощь", "Help"), "help"),
             ],
             [
-                button(
-                    t("Баланс", "Balance") + " · " + money(total(db, uid)), "balance"
-                ),
-                button(t("Цены и тарифы", "Prices"), "prices"),
+                button(t("Баланс", "Balance"), "balance"),
+                button(t("Язык", "Language"), "lang"),
             ],
-            [
-                button(t("Приглашения", "Invites"), "ref"),
-                button(t("Настройки", "Settings"), "lang"),
-            ],
+            row("₽ / USDT", "currency"),
+            row(t("Реферальная программа", "Referral program"), "ref"),
             row(t("Политика конфиденциальности", "Privacy policy"), "privacy"),
             row(t("Пользовательское соглашение", "Terms of use"), "terms"),
         ]
     )
-    if APP_URL:
-        keys.insert(
-            0,
-            [
-                {
-                    "text": t("Открыть магазин", "Open Mini App"),
-                    "web_app": {"url": APP_URL},
-                }
-            ],
-        )
     if can_manage(db, uid):
         keys.append(row("Админ-панель", "a:panel"))
-    available = sum(total(db, 0, k) > 0 for k in PRODUCTS)
-    label = t("В наличии", "In stock")
     status = (
         t("Заказы на паузе", "Orders paused")
         if not active
@@ -519,8 +487,13 @@ def accepted(db, uid, action, msg, bot):
     return (
         f"<b>{BRAND}</b>  ·  "
         + t("Нейросети и подписки", "AI tools and subscriptions")
-        + f"\n<blockquote>{label}   <b>{available} / {len(PRODUCTS)}</b>     ·     {status}</blockquote>"
-        + ("\n<i>Platega test</i>" if review.REVIEW else ""),
+        + "\n"
+        + t("Баланс", "Balance")
+        + f"   <b>{money(total(db,uid))}</b>    ·    /prices"
+        + "\n<i>"
+        + status
+        + (" · Platega test" if review.REVIEW else "")
+        + "</i>",
         keys,
     )
 
@@ -1176,11 +1149,35 @@ def admin_page(db, uid, action, msg, typing):
             row(ICONS[target], "iconpreview:" + target, "primary"),
             row("Назад · Значки", "a:icons"),
         )
-    if action == "a:icons":
+    if action == "a:app":
+        info = (
+            (
+                "Адрес витрины\n<code>"
+                + html.escape(APP_URL)
+                + "</code>\n\nПроверка сервера\n"
+                + html.escape(APP_URL)
+                + "health"
+            )
+            if APP_URL
+            else (
+                "Публичный адрес не задан. Включите автоматический домен на Bothost и пересоберите проект. Если адрес не подставился, укажите его в MINI_APP_URL."
+            )
+        )
         return screen(
+            "Mini App", info, [ui.storefront("Открыть магазин", APP_URL)], panel
+        )
+    if action == "a:icons":
+        return paired(
             "Логотипы",
-            "Создать или подключить набор ChatGPT и Codex от имени владельца бота? Для показа нужен доступ к кастомным эмодзи.",
-            *([row("Подключить набор", "a:install", "primary")] if admin(uid) else []),
+            "Подключите значки меню или логотипы каталога. Бот создаст выбранный набор от имени владельца или подключит существующий. Для показа нужны права Telegram на кастомные эмодзи.",
+            *(
+                [
+                    row("Подключить значки меню", "a:menuicons"),
+                    row("Подключить ChatGPT и Codex", "a:install"),
+                ]
+                if admin(uid)
+                else []
+            ),
             *[
                 [button(ICONS[k], "a:icon:" + k) for k in list(ICONS)[i : i + 2]]
                 for i in range(0, len(ICONS), 2)
@@ -1206,7 +1203,7 @@ def admin_page(db, uid, action, msg, typing):
             ],
             [button(f"Входящие · {tickets}", "a:list:0"), button("Журнал", "a:m:log")],
             *([row("Администраторы", "a:roles")] if admin(uid) else []),
-            row("Логотипы каталога", "a:icons"),
+            [button("Значки", "a:icons"), button("Mini App", "a:app")],
             [
                 button("Объявление", "a:post"),
                 button("Отчёты", "a:stats"),
@@ -1408,14 +1405,17 @@ class APIError(Exception):
 
 def call(method, **params):
     url = "https://api.telegram.org/bot" + TOKEN + "/" + method
-    if method == "sendPhoto" and isinstance(params.get("photo"), Path):
-        file = params.pop("photo")
-        params["reply_markup"] = json.dumps(params["reply_markup"], ensure_ascii=False)
+    cover = params.get("rich_message", {}).get("media")
+    if cover or (method == "sendPhoto" and isinstance(params.get("photo"), Path)):
+        key = "cover" if cover else "photo"
+        file = BANNER if cover else params.pop("photo")
+        field = "rich_message" if cover else "reply_markup"
+        params[field] = json.dumps(params[field], ensure_ascii=False)
         with file.open("rb") as stream:
             response = http.post(
                 url,
                 data=params,
-                files={"photo": (file.name, stream, "image/jpeg")},
+                files={key: (file.name, stream, "image/jpeg")},
                 timeout=(8, 45),
             )
     else:
@@ -1569,10 +1569,15 @@ def deliver(db, limit=12):
 GROUPS = {"chatgpt": "ChatGPT", "codex": "Codex"}
 
 
-def install_icons(bot, uid):
+def install_icons(bot, uid, menu=False):
     if not admin(uid):
         raise PermissionError
-    name = "FS_AI_by_" + bot
+    name = ("FS_Menu_by_" if menu else "FS_AI_by_") + bot
+    folder = Path(__file__).parent / "icons"
+    symbols = {"chatgpt": "🤖", "codex": "💻"}
+    if menu:
+        folder = folder / "menu"
+        symbols = ui.MENU_SYMBOLS
     try:
         pack = call("getStickerSet", name=name)
     except APIError as exc:
@@ -1580,22 +1585,23 @@ def install_icons(bot, uid):
             raise
         stickers = [
             {"sticker": "attach://" + k, "format": "static", "emoji_list": [e]}
-            for k, e in zip(GROUPS, ["🤖", "💻"])
+            for k, e in symbols.items()
         ]
         files = {
             k: (
                 k + ".png",
-                (Path(__file__).parent / "icons" / (k + ".png")).read_bytes(),
+                (folder / (k + ".png")).read_bytes(),
                 "image/png",
             )
-            for k in GROUPS
+            for k in symbols
         }
         result = http.post(
             "https://api.telegram.org/bot" + TOKEN + "/createNewStickerSet",
             data=dict(
                 user_id=uid,
                 name=name,
-                title="Falling Soul · AI",
+                title="Falling Soul · Menu" if menu else "Falling Soul · AI",
+                needs_repainting="true" if menu else "false",
                 sticker_type="custom_emoji",
                 stickers=json.dumps(stickers),
             ),
@@ -1605,9 +1611,12 @@ def install_icons(bot, uid):
         if not result.get("ok"):
             raise APIError(result.get("error_code"))
         pack = call("getStickerSet", name=name)
-    if len(pack["stickers"]) != 2:
+    if len(pack["stickers"]) != len(symbols):
         raise ValueError
-    return {k: x["custom_emoji_id"] for k, x in zip(GROUPS, pack["stickers"])}
+    ids = {k: x["custom_emoji_id"] for k, x in zip(symbols, pack["stickers"])}
+    if menu:
+        ids["terms"] = ids["privacy"]
+    return ids
 
 
 ICONS = {
@@ -1668,20 +1677,31 @@ def decorate(db, keys):
                 b["icon_custom_emoji_id"] = icon
 
 
-def display(uid, body, markup, message):
-    banner = Path(__file__).parent / "web" / "banner.jpg"
+def display(uid, body, markup, message, rich_page=False):
+    rows = markup["inline_keyboard"]
     home = any(
-        b.get("callback_data") == "shop"
-        for line in markup["inline_keyboard"]
-        for b in line
+        b.get("callback_data") == "privacy" for row in rows for b in row
+    ) and bool(rows and rows[0] and rows[0][0].get("style") == "success")
+    banner = (
+        BANNER if home and BRAND == "Falling Soul Shop" and BANNER.is_file() else None
     )
-    if (
-        not message
-        and home
-        and BRAND == "Falling Soul Shop"
-        and banner.is_file()
-        and len(body) < 900
-    ):
+    if ui.RICH_MENU and (home or rich_page) and not (message and message.get("photo")):
+        method = "editMessageText" if message else "sendRichMessage"
+        args = {"chat_id": uid}
+        if message:
+            args["message_id"] = message["message_id"]
+        # The media field is optional. Retry only after explicit API rejection.
+        for with_cover in ([True, False] if banner else [False]):
+            try:
+                return call(
+                    method, rich_message=ui.rich_menu(body, rows, with_cover), **args
+                )
+            except APIError as exc:
+                if exc.args[0] == 404:
+                    break
+                if exc.args[0] != 400:
+                    raise
+    if not message and banner and len(body) < 900:
         try:
             return call(
                 "sendPhoto",
@@ -1769,9 +1789,10 @@ def handle(db, u, bot):
         ).rowcount:
             return
         body, keys = accepted(db, uid, cb.get("data") if cb else None, msg, bot)
-    if data == "a:install" and admin(uid):
+    if data in ("a:install", "a:menuicons") and admin(uid):
         try:
-            icons = install_icons(bot, uid)
+            menu = data == "a:menuicons"
+            icons = install_icons(bot, uid, menu)
             with db:
                 for k, v in icons.items():
                     put(db, "icon:" + k, v)
@@ -1779,7 +1800,11 @@ def handle(db, u, bot):
             body, keys = screen(
                 "Логотипы",
                 "Набор подключён. Проверьте кнопки.",
-                *[row(v, "section:" + k) for k, v in GROUPS.items()],
+                *(
+                    [row("Открыть меню", "home")]
+                    if menu
+                    else [row(v, "section:" + k) for k, v in GROUPS.items()]
+                ),
                 row("Назад · Управление", "a:panel"),
             )
         except (APIError, requests.RequestException, OSError, ValueError, KeyError):
@@ -1791,8 +1816,22 @@ def handle(db, u, bot):
     decorate(db, keys)
     markup = ui.layout(keys)
     message = msg if cb else None
+    rich_page = data in (
+        "shop",
+        "profile",
+        "help",
+        "lang",
+        "currency",
+        "balance",
+        "ref",
+        "prices",
+    ) or data.startswith(("section:", "item:", "qty:", "details:"))
+    if not cb and msg.get("text") in ("/shop", "/profile", "/start profile", "/prices"):
+        rich_page = True
+    if data == "help" and can_manage(db, uid):
+        rich_page = False
     try:
-        display(uid, body, markup, message)
+        display(uid, body, markup, message, rich_page)
     except APIError as exc:
         if exc.args[0] != 400 or not any(
             "icon_custom_emoji_id" in b for line in keys for b in line
@@ -1801,13 +1840,13 @@ def handle(db, u, bot):
         for line in keys:
             for b in line:
                 b.pop("icon_custom_emoji_id", None)
-        if data == "a:install" or any(
+        if data in ("a:install", "a:menuicons") or any(
             b.get("callback_data", "").startswith("iconpreview:")
             for line in keys
             for b in line
         ):
             body = "Telegram не разрешил показ значков. Проверьте Premium владельца."
-        display(uid, body, markup, message)
+        display(uid, body, markup, message, rich_page)
         with db:
             put(db, "logos", "off")
 
@@ -1815,7 +1854,14 @@ def handle(db, u, bot):
 def main():
     if not TOKEN:
         raise SystemExit("Set BOT_TOKEN")
-    db = connect(DB)
+    with ExitStack() as cleanup:
+        db = connect(DB)
+        cleanup.callback(db.close)
+        cleanup.callback(http.close)
+        poll(db, cleanup)
+
+
+def poll(db, cleanup):
     bot = None
     server = None
     pause = 2
@@ -1823,10 +1869,17 @@ def main():
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v14 | payments off", flush=True)
-            if APP_URL and not server:
+                print(f"Started @{bot} | catalog-v15 | payments off", flush=True)
+            if (APP_URL or (os.getenv("BOT_ID") and os.getenv("PORT"))) and not server:
                 try:
                     server = miniapp.serve(sys.modules[__name__], DB, bot, TOKEN)
+                    cleanup.callback(server.task_dispatcher.shutdown)
+                    cleanup.callback(server.close)
+                    print(
+                        "Mini App URL:",
+                        APP_URL or "set DOMAIN or MINI_APP_URL",
+                        flush=True,
+                    )
                 except (OSError, ValueError, ImportError) as err:
                     raise SystemExit(f"Mini App failed to start: {err}") from err
             deliver(db)

@@ -54,6 +54,19 @@ def public_url(value):
     return "https://" + url.netloc + "/"
 
 
+def configured_url(env):
+    """Bothost exports DOMAIN without a scheme. An explicit HTTPS URL takes precedence."""
+    explicit = env.get("MINI_APP_URL", "").strip()
+    if explicit:
+        return public_url(explicit)
+    host = env.get("DOMAIN", "").strip().rstrip("/")
+    if not host or "." not in host:
+        return ""
+    if not re.fullmatch(r"(?:https://)?[a-zA-Z0-9.-]+", host):
+        return ""
+    return public_url(host if host.startswith("https://") else "https://" + host)
+
+
 def identity(raw, token):
     """Only accept Telegram-signed launch data for this bot, for one hour."""
     if not token or not raw or len(raw) > 10000:
@@ -149,6 +162,8 @@ def application(store, path, bot, token=None):
 
         if env["REQUEST_METHOD"] not in ("GET", "HEAD"):
             return send("405 Method Not Allowed")
+        if route == "/health":
+            return send("200 OK", b'{"ok":true}')
         if route in assets:
             mime, data = assets[route]
             return send("200 OK", data, mime)

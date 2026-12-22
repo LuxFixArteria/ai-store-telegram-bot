@@ -85,7 +85,21 @@ def run():
             raw + "&id=11",
         ):
             fetch("/api/me", 401, invalid)
-        main.APP_URL = miniapp.public_url("https://example.org")
+        assert fetch("/health") == b'{"ok":true}'
+        assert miniapp.configured_url({}) == ""
+        assert (
+            miniapp.configured_url({"DOMAIN": "store.bothost.tech"})
+            == "https://store.bothost.tech/"
+        )
+        assert (
+            miniapp.configured_url({"DOMAIN": "https://store.bothost.ru/"})
+            == "https://store.bothost.ru/"
+        )
+        assert miniapp.configured_url({"DOMAIN": "user@malformed.test"}) == ""
+        main.APP_URL = miniapp.configured_url(
+            {"MINI_APP_URL": "https://example.org", "DOMAIN": "other.example"}
+        )
+        main.ui.RICH_MENU = False
         main.BRAND = "Falling Soul Shop"
         calls = []
         main.call = lambda method, **kwargs: calls.append((method, kwargs))
