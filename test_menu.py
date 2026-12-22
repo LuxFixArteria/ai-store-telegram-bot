@@ -101,6 +101,9 @@ def run():
         method, reply = act(buyer, data)
         assert method == "editMessageText" and reply["message_id"] == 25
         assert "<tg-button-row>" in reply["rich_message"]["html"]
+    rich = act(buyer, "balance")[1]["rich_message"]["html"]
+    assert "Пополнить баланс" in rich and "10 000 ₽" in rich
+    assert 'type="web_app" url="https://test.bothost.tech/?topup=1"' in rich
     m.APP_URL = ""
     assert 'type="callback_data" data="shop"' in str(act(buyer, "/start"))
 

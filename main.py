@@ -182,6 +182,7 @@ def accepted(db, uid, action, msg, bot):
                 "/terms": "terms",
                 "/prices": "prices",
                 "/profile": "profile",
+                "/balance": "balance",
                 "/stop": "mute",
             }.get(raw.split()[0], "home")
         elif (
@@ -419,18 +420,54 @@ def accepted(db, uid, action, msg, bot):
         )
         return screen(title, review.document(action, bot, price_list(db)), home)
     if action == "balance":
+        label = tr("Пополнить баланс", "Top up balance")
+        topup = (
+            [ui.storefront(label, APP_URL + "?topup=1")]
+            if APP_URL
+            else row(label, "topup")
+        )
         return screen(
             tr("Баланс", "Balance"),
             money(total(db, uid))
             + "\n"
             + tr(
-                "Внутренний баланс · оплата отключена",
-                "Store credit · payments disabled",
+                "За одно пополнение — от 0,01 до 10 000 ₽.\nОплата пока отключена.",
+                "From 0.01 to 10,000 ₽ per top-up.\nPayments are currently disabled.",
             )
             + "\n\n"
             + ledger(db, uid),
+            topup,
             helpbtn,
             home,
+        )
+    if action == "topup":
+        # Text fallback for installations without a Mini App domain.
+        title = tr("Пополнить баланс", "Top up balance")
+        back = row(tr("Назад · Баланс", "Back · Balance"), "balance")
+        prompt = tr(
+            "Введите сумму от 0,01 до 10 000 ₽ за одно пополнение.",
+            "Enter an amount from 0.01 to 10,000 ₽ per top-up.",
+        )
+        if typing:
+            try:
+                amount = review.parse_amount(text)
+            except ValueError:
+                prompt = tr("Недопустимая сумма. ", "Invalid amount. ") + prompt
+            else:
+                return screen(
+                    title,
+                    money(amount)
+                    + "\n"
+                    + tr(
+                        "Сумма допустима. Оплата отключена, баланс не изменился.",
+                        "Valid amount. Payments are disabled, balance unchanged.",
+                    ),
+                    row(tr("Изменить сумму", "Change amount"), "topup"),
+                    back,
+                )
+        waiting(db, uid, "topup")
+        return screen(
+            title, prompt + "\n" + tr("Оплата отключена.", "Payments disabled."), back
         )
     if action == "lang":
         return paired(
@@ -1753,6 +1790,10 @@ def decorate(db, keys):
                 or data == "home"
             ):
                 group = "back"
+            elif data == "topup" or b.get("web_app", {}).get("url", "").endswith(
+                "?topup=1"
+            ):
+                group = "balance"
             elif "web_app" in b:
                 group = "shop"
             elif data == "a:panel":
@@ -1996,7 +2037,7 @@ def poll(db, cleanup):
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v16.1 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v16.2 | payments off", flush=True)
             if (APP_URL or (os.getenv("BOT_ID") and os.getenv("PORT"))) and not server:
                 try:
                     server = miniapp.serve(sys.modules[__name__], DB, bot, TOKEN)

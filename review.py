@@ -18,6 +18,19 @@ def check_amount(kopecks):
     return kopecks
 
 
+def parse_amount(value):
+    """Parse rubles exactly, including amounts pasted with a thousands separator."""
+    match = re.fullmatch(
+        r"([0-9]{1,5}|[1-9][0-9]?[ \u00a0\u202f][0-9]{3})(?:[.,]([0-9]{1,2}))?",
+        value.strip(),
+    )
+    if not match:
+        raise ValueError("Введите сумму в рублях с точностью до копейки")
+    whole = int("".join(match[1].split()))
+    fraction = int((match[2] or "").ljust(2, "0"))
+    return check_amount(whole * 100 + fraction)
+
+
 DESCRIPTIONS = {
     "plus": (
         "Аккаунт с ChatGPT Plus для работы с текстами, файлами и идеями. Codex не активирован.",

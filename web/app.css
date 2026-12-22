@@ -583,6 +583,75 @@ details,
   overflow: hidden;
   gap: 0;
 }
+#topup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+#topup label {
+  font-weight: 700;
+}
+.amount-field {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid #ffffff30;
+  background: #09091088;
+  border-radius: 16px;
+  font-size: 26px;
+  font-weight: 800;
+  color: var(--purple);
+}
+.amount-field:focus-within {
+  border-color: var(--purple);
+}
+.amount-field:has([aria-invalid="true"]) {
+  border-color: #ff9aaf;
+}
+#amount {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  background: none;
+  border: 0;
+  outline: 0;
+  padding: 0;
+  color: white;
+}
+.presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 6px 0;
+}
+.presets button {
+  background: #ffffff09;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  min-height: 45px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.presets [aria-pressed="true"] {
+  border-color: var(--purple);
+  color: #decfff;
+  background: #9964ff30;
+}
+#amountError {
+  color: #ffafbf;
+}
+#topup .solid:disabled {
+  cursor: default;
+  background: #302d40;
+  color: #bbb7ca;
+  box-shadow: none;
+}
+#topup .note {
+  text-align: center;
+  font-size: 13px;
+}
 .choices button,
 .choices a {
   display: flex;

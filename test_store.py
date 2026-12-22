@@ -157,6 +157,16 @@ for bad in (1000001, -1, 0, True, 1.1):
     raise AssertionError(bad)
 print("PASS: review documents, prices, limits")
 
+click(U, "ru")
+original = m.total(db, U)
+assert "topup" in str(click(U, "balance")["reply_markup"])
+assert "10 000 ₽" in click(U, "topup")["text"]
+for invalid in ("0", "-1", "10000,01", "10001", "1e3", "100.001"):
+    assert "Недопустимая сумма" in act(U, invalid)["text"]
+assert "Сумма допустима" in act(U, "10 000,00")["text"]
+assert m.total(db, U) == original
+print("PASS: chat top-up fallback validates without crediting funds")
+
 click(A, "a:m:find")
 assert "202" in act(A, "202")["text"]
 

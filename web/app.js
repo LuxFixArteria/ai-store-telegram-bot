@@ -21,9 +21,10 @@ const rub = (n) =>
   (n / 100).toLocaleString("ru-RU", {
     minimumFractionDigits: n % 100 ? 2 : 0,
   }) + " ₽";
+let openTopup = new URLSearchParams(location.search).get("topup") === "1";
 let tg,
   data,
-  tab = "shop",
+  tab = openTopup ? "profile" : "shop",
   filter = "all",
   order = 0,
   product,
@@ -90,12 +91,14 @@ function modal(html) {
   dlg.scrollTop = 0;
   backButton();
 }
-async function api(route, headers = {}) {
+async function api(route, headers = {}, payload) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 9000);
   try {
     const res = await fetch("/api/" + route, {
       headers,
+      method: payload === undefined ? "GET" : "POST",
+      body: payload,
       signal: controller.signal,
       cache: "no-store",
     });
@@ -152,8 +155,99 @@ function help() {
   $("#helpPage").innerHTML =
     `<h2>Помощь</h2><div class="box accent"><h2>Есть вопрос?</h2><p>Отправьте боту сообщение или фото с подписью. Ответ придёт в тот же чат.</p>${support()}</div>
  <details class="box"><summary>Как выбрать товар?</summary>Откройте карточку и сверьте состав. В комплекте Plus + Codex уже есть активация. Для отдельной активации нужен свой аккаунт.</details>
- <details class="box"><summary>Как оплатить?</summary>Оплата через Platega настраивается. Сейчас можно посмотреть цены и добавить товары в избранное.</details>
+ <details class="box"><summary>Как пополнить баланс?</summary>В профиле нажмите «Пополнить баланс». Выберите готовую сумму или введите свою от 0,01 до ${rub(data.limit)} за одно пополнение. Пока можно только проверить сумму. Оплата отключена.</details>
  <details class="box"><summary>Гарантия и возврат</summary>${esc(data.warranty)} ${esc(data.refund)}</details>${docs()}`;
+}
+function topup(initial = "") {
+  const limit = rub(data.limit);
+  const presets = [100, 500, 1000, 2000, 5000, data.limit / 100];
+  modal(`<h2 id="modalName">Пополнить баланс</h2>
+    <form id="topup" novalidate>
+      <label for="amount">Сумма пополнения</label>
+      <div class="amount-field">
+        <input id="amount" type="text" inputmode="decimal" autocomplete="off" placeholder="0,00" aria-describedby="range amountError">
+        <span>₽</span>
+      </div>
+      <p id="range">От 0,01 до ${limit} за одно пополнение</p>
+      <div class="presets">${presets.map((n) => `<button type="button" data-rubles="${n}">${rub(n * 100)}</button>`).join("")}</div>
+      <p id="amountError" role="alert" hidden></p>
+      <button type="submit" class="solid">Проверить сумму</button>
+      <p class="note">Оплата пока отключена. Баланс не изменится.</p>
+    </form>`);
+  const form = $("#topup"),
+    input = $("#amount"),
+    message = $("#amountError"),
+    submit = form.querySelector('[type="submit"]');
+  const buttons = form.querySelectorAll("[data-rubles]");
+  const showError = (text) => {
+    message.textContent = text;
+    message.hidden = !text;
+  };
+  function validate() {
+    const raw = input.value.trim();
+    const parts =
+      /^([0-9]{1,5}|[1-9][0-9]?[ \u00a0\u202f][0-9]{3})(?:[.,]([0-9]{1,2}))?$/.exec(
+        raw,
+      );
+    let error = "",
+      amount = 0;
+    if (parts) {
+      amount =
+        Number(parts[1].replace(/\s/g, "")) * 100 +
+        Number((parts[2] || "").padEnd(2, "0"));
+      if (!amount) error = "Минимальная сумма — 0,01 ₽.";
+      else if (amount > data.limit) error = `Сумма превышает лимит ${limit}.`;
+    } else if (raw) {
+      error = `Введите от 0,01 до ${limit} с точностью до копейки.`;
+    }
+    for (const button of buttons)
+      button.setAttribute(
+        "aria-pressed",
+        Number(button.dataset.rubles) * 100 === amount,
+      );
+    input.setAttribute("aria-invalid", Boolean(error));
+    showError(error);
+    submit.disabled = !raw || Boolean(error);
+    return !submit.disabled;
+  }
+  for (const button of buttons)
+    button.onclick = () => {
+      input.value = button.dataset.rubles;
+      validate();
+    };
+  input.value = initial;
+  input.oninput = validate;
+  validate();
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (input.disabled || !validate()) return;
+    const value = input.value.trim();
+    for (const control of form.elements) control.disabled = true;
+    submit.textContent = "Проверяем…";
+    try {
+      const result = await api(
+        "topup/preview",
+        { "X-Telegram-Init-Data": tg.initData },
+        value,
+      );
+      if (!dlg.open || !form.isConnected) return;
+      modal(`<h2 id="modalName">Сумма в пределах лимита</h2>
+        <div class="box accent"><div class="line">Пополнение<strong>${rub(result.kopecks)}</strong></div>
+        <p>Лимит за одну операцию — ${limit}.</p></div>
+        <p>Оплата пока отключена. Деньги не списаны, баланс не изменился.</p>
+        <button class="solid" id="changeAmount">Изменить сумму</button>
+        <button class="secondary" data-action="close">Вернуться в профиль</button>`);
+      $("#changeAmount").onclick = () => topup(value);
+    } catch (e) {
+      for (const control of form.elements) control.disabled = false;
+      submit.textContent = "Проверить сумму";
+      if (e.message === "401")
+        showError("Откройте магазин заново через Telegram.");
+      else if (e.message === "400")
+        showError(`Введите от 0,01 до ${limit} с точностью до копейки.`);
+      else showError("Не удалось проверить сумму. Попробуйте ещё раз.");
+    }
+  };
 }
 async function profile() {
   const el = $("#profile"),
@@ -163,8 +257,13 @@ async function profile() {
     el.innerHTML = '<div class="loading"></div>';
     try {
       const me = await api("me", { "X-Telegram-Init-Data": tg.initData });
-      card = `<div class="box accent"><h2>${esc(me.name)}</h2><p>ID ${esc(me.id)} ${me.joined ? " · с " + esc(me.joined) : ""}</p><div class="line">Баланс<strong>${rub(me.balance)}</strong></div></div>
+      card = `<div class="box accent"><h2>${esc(me.name)}</h2><p>ID ${esc(me.id)} ${me.joined ? " · с " + esc(me.joined) : ""}</p><div class="line">Баланс<strong>${rub(me.balance)}</strong></div>
+ <button class="solid" data-action="topup">${icon("wallet")}Пополнить баланс</button></div>
  <div class="box"><b>Последние операции</b><p class="document">${me.history === "—" ? "Операций пока нет" : esc(me.history)}</p></div>${link("profile", "Настройки в боте", "person", "secondary")}`;
+      if (openTopup && request === profileRequest && tab === "profile") {
+        openTopup = false;
+        if (!dlg.open) topup();
+      }
     } catch (e) {
       if (e.message !== "401") card = error;
     }
@@ -173,6 +272,7 @@ async function profile() {
     el.innerHTML = `<h2>Профиль</h2>${card}${docs()}`;
 }
 function navigate(id) {
+  if (id !== "profile") openTopup = false;
   if (dlg.open) dlg.close();
   tab = id;
   document
@@ -255,6 +355,7 @@ async function documentPage(id) {
   }
 }
 const actions = {
+  topup,
   close: () => dlg.close(),
   retry: () => (tab === "profile" && data ? profile() : load()),
   reset: () => {

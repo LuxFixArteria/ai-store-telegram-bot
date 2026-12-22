@@ -160,6 +160,27 @@ def application(store, path, bot, token=None):
             )
             return [body] if env["REQUEST_METHOD"] != "HEAD" else []
 
+        if route == "/api/topup/preview":
+            # Only validate the amount. This endpoint never creates a payment
+            # or writes to the balance, even if review labels are turned off.
+            if env["REQUEST_METHOD"] != "POST":
+                return send("405 Method Not Allowed")
+            if not identity(env.get("HTTP_X_TELEGRAM_INIT_DATA"), token):
+                return send("401 Unauthorized")
+            if env.get("CONTENT_TYPE", "").split(";")[0].lower() != "text/plain":
+                return send("415 Unsupported Media Type")
+            try:
+                length = int(env.get("CONTENT_LENGTH") or "0")
+                if not 1 <= length <= 64:
+                    return send("400 Bad Request")
+                raw = env["wsgi.input"].read(length)
+                if len(raw) != length:
+                    return send("400 Bad Request")
+                amount = review.parse_amount(raw.decode("utf-8"))
+            except ValueError:
+                return send("400 Bad Request")
+            return send("200 OK", json.dumps({"kopecks": amount}).encode())
+
         if env["REQUEST_METHOD"] not in ("GET", "HEAD"):
             return send("405 Method Not Allowed")
         if route == "/health":

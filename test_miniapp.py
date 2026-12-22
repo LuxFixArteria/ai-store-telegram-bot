@@ -1,6 +1,7 @@
 """Offline checks with a temporary store. No contact with Telegram."""
 
 from pathlib import Path
+from io import BytesIO
 from tempfile import TemporaryDirectory
 import hmac
 import json
@@ -38,7 +39,7 @@ def run():
             )
         app = miniapp.application(main, path, "examplebot", "offline")
 
-        def fetch(route, status=200, raw="", method="GET"):
+        def fetch(route, status=200, raw="", method="GET", data=b"", mime="text/plain"):
             result = []
             body = b"".join(
                 app(
@@ -46,6 +47,9 @@ def run():
                         PATH_INFO=route,
                         REQUEST_METHOD=method,
                         HTTP_X_TELEGRAM_INIT_DATA=raw,
+                        CONTENT_LENGTH=str(len(data)),
+                        CONTENT_TYPE=mime,
+                        **{"wsgi.input": BytesIO(data)},
                     ),
                     lambda s, h: result.append((s, dict(h))),
                 )
@@ -76,6 +80,54 @@ def run():
         raw = signed(10)
         me = fetch("/api/me", raw=raw)
         assert me["balance"] == 3525 and me["id"] == "10"
+        preview = "/api/topup/preview"
+        movements = db.execute("SELECT * FROM movements ORDER BY id").fetchall()
+        assert fetch("/api/catalog")["limit"] == 1_000_000
+        assert "от 0,01 до 10 000 ₽" in fetch("/api/terms")["text"]
+        fetch(preview, 405, raw)
+        fetch(preview, 415, raw, "POST", b"100", "application/json")
+        for value, expected in (
+            ("0,01", 1),
+            ("10.1", 1010),
+            ("500", 50000),
+            ("9999.99", 999999),
+            ("10 000", 1000000),
+            ("10\u00a0000,00", 1000000),
+            ("10000.00", 1000000),
+        ):
+            result = fetch(
+                preview, 200, raw, "POST", value.encode(), "text/plain;charset=UTF-8"
+            )
+            assert result == {"kopecks": expected}
+        for invalid in (
+            b"",
+            b" ",
+            b"0",
+            b"0.0",
+            b"0,00",
+            b"-1",
+            b"+500",
+            b"10000.01",
+            b"10 000,01",
+            b"10001",
+            b"99999",
+            b"100000",
+            b"0.001",
+            b"1,234",
+            b"1e3",
+            b"NaN",
+            b"Infinity",
+            b"1,0.0",
+            b"1\n2",
+            b"1 0",
+            b"\xff",
+            b"9" * 100,
+            b"10000.00000000001",
+            b'{"amount":1,"id":11}',
+        ):
+            fetch(preview, 400, raw, "POST", invalid)
+        assert fetch("/api/me", raw=raw) == me
+        assert db.execute("SELECT * FROM movements ORDER BY id").fetchall() == movements
         for invalid in (
             "",
             raw[:-1],
@@ -85,6 +137,7 @@ def run():
             raw + "&id=11",
         ):
             fetch("/api/me", 401, invalid)
+            fetch(preview, 401, invalid, "POST", b"100")
         assert fetch("/health") == b'{"ok":true}'
         assert miniapp.configured_url({}) == ""
         assert (
@@ -100,6 +153,10 @@ def run():
             {"MINI_APP_URL": "https://example.org", "DOMAIN": "other.example"}
         )
         main.ui.RICH_MENU = False
+        body, rows = main.accepted(db, 10, None, {"text": "/balance"}, "examplebot")
+        assert "10 000 ₽" in body
+        assert rows[0][0]["text"] == "Пополнить баланс"
+        assert rows[0][0]["web_app"]["url"] == "https://example.org/?topup=1"
         main.BRAND = "Falling Soul Shop"
         calls = []
         main.call = lambda method, **kwargs: calls.append((method, kwargs))
@@ -139,7 +196,7 @@ def run():
         )
         db.close()
     print(
-        "PASS: Mini App assets, isolation, live prices and stock, signed profile, banner, caption editing, support and profile"
+        "PASS: Mini App assets, isolation, live prices and stock, signed profile, banner, caption editing, support and top-up limits"
     )
 
 
