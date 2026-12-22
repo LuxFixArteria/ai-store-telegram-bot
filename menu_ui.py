@@ -82,11 +82,11 @@ def render(call, chat_id, text, markup, message=None):
     )
 
 
-class HomeRows(list):
-    """Keep the paired shortcuts on the home screen intact."""
+class Grid(list):
+    """Preserve explicit groups on dashboard and settings screens."""
 
 
 def layout(rows):
-    if isinstance(rows, HomeRows):
+    if isinstance(rows, Grid):
         return {"inline_keyboard": list(rows)}
     return keyboard(*(item for line in rows for item in line))

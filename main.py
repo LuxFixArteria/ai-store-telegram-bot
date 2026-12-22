@@ -12,12 +12,15 @@ import sqlite3
 import time
 import requests
 import review
+import miniapp
+import sys
 import menu_ui as ui
 from menu_ui import button, row
 
 BRAND = html.escape(os.getenv("STORE_NAME", "Falling Soul Shop")[:60])
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TOKEN")
 DB = os.getenv("DB_PATH") or os.path.join(os.getenv("DATA_DIR") or ".", "store.sqlite3")
+APP_URL = miniapp.public_url(os.getenv("MINI_APP_URL", "").strip())
 http = requests.Session()
 OWNER_HASH = "6f262f25493e434013e14261c416e18871c1e05c328ade7e6c97f71385b44fd3"
 PRODUCTS = {
@@ -89,10 +92,15 @@ def owner(db):
 
 def screen(title, note, *rows):
     return (
-        f"<b>{BRAND}</b> → <b>{html.escape(title)}</b>"
+        f"<b>{html.escape(title)}</b>  ·  <i>{BRAND}</i>"
         + ("\n\n" + note if note else ""),
         list(rows),
     )
+
+
+def paired(title, note, *rows):
+    body, keys = screen(title, note, *rows)
+    return body, ui.Grid(keys)
 
 
 def waiting(db, uid, action):
@@ -159,6 +167,8 @@ def accepted(db, uid, action, msg, bot):
         )
         if raw == "/start admin" and can_manage(db, uid):
             action = "a:panel"
+        elif raw in ("/start support", "/start profile"):
+            action = raw.split()[1]
         elif raw.startswith("/"):
             action = {
                 "/admin": "a:panel",
@@ -213,9 +223,9 @@ def accepted(db, uid, action, msg, bot):
             if muted
             else row(tr("Отключить объявления", "Mute announcements"), "mute")
         )
-        return screen(
+        return paired(
             tr("Профиль", "Profile"),
-            f"ID   <code>{uid}</code>\n{tr('С нами с', 'Joined')}   {user['joined']}\n{tr('Валюта', 'Currency')}   {user['currency']}",
+            f"<blockquote>{tr('Баланс', 'Balance')}   <b>{money(total(db, uid))}</b>\nID   <code>{uid}</code></blockquote>\n{tr('С нами с', 'Joined')}   {user['joined']}\n{tr('Валюта', 'Currency')}   {user['currency']}",
             [
                 button("Русский", "ru", "success" if user["lang"] == "ru" else None),
                 button("English", "en", "success" if user["lang"] == "en" else None),
@@ -362,7 +372,11 @@ def accepted(db, uid, action, msg, bot):
                 if n
                 else tr("Нет в наличии", "Sold out")
             )
-            return path, [
+            summary = (
+                f"{path}\n\n{review.DESCRIPTIONS[sku][int(not ru)]}\n\n"
+                f"<blockquote>{stock}\n{qty} × {review.rub(unit)}   ·   <b>{price}</b></blockquote>"
+            )
+            return summary, [
                 row(
                     tr("Оплата недоступна", "Payment disabled") + " · " + price,
                     "pay:" + sku,
@@ -374,7 +388,7 @@ def accepted(db, uid, action, msg, bot):
                     "primary",
                 ),
                 row(
-                    tr("О товаре", "Details") + " · " + stock,
+                    tr("Гарантия и возврат", "Warranty and returns"),
                     f"details:{sku}:{qty}",
                     "success" if n >= qty else "danger",
                 ),
@@ -388,6 +402,7 @@ def accepted(db, uid, action, msg, bot):
                 row(tr("Назад · Меню", "Back · Menu"), "home"),
             ]
         path = ui.title(tr("Каталог", "Catalog"), tr("Все товары", "All products"))
+        path += "\n" + tr("Гарантия магазина · 4 часа", "Store warranty · 4 hours")
         if not active:
             path += " · " + tr("Заказы на паузе", "Orders paused")
         return path, [*inventory(db, "item:", ru), home]
@@ -423,9 +438,14 @@ def accepted(db, uid, action, msg, bot):
             home,
         )
     if action in ("lang", "currency"):
-        return screen(
+        return paired(
             tr("Настройки", "Settings"),
-            tr("Выберите язык или валюту.", "Select language or currency."),
+            tr("Язык и валюта", "Language and currency")
+            + "   ·   <b>"
+            + user["lang"].upper()
+            + "   /   "
+            + user["currency"]
+            + "</b>",
             [
                 button("Русский", "ru", "success" if user["lang"] == "ru" else None),
                 button("English", "en", "success" if user["lang"] == "en" else None),
@@ -455,7 +475,7 @@ def accepted(db, uid, action, msg, bot):
                 "success" if stock else "danger",
             )
         )
-    keys = ui.HomeRows(
+    keys = ui.Grid(
         [
             row(t("Каталог", "Catalog"), "shop", "primary"),
             categories,
@@ -477,12 +497,30 @@ def accepted(db, uid, action, msg, bot):
             row(t("Пользовательское соглашение", "Terms of use"), "terms"),
         ]
     )
+    if APP_URL:
+        keys.insert(
+            0,
+            [
+                {
+                    "text": t("Открыть магазин", "Open Mini App"),
+                    "web_app": {"url": APP_URL},
+                }
+            ],
+        )
     if can_manage(db, uid):
-        keys.append(row("Админ-панель", "a:panel", "primary"))
+        keys.append(row("Админ-панель", "a:panel"))
+    available = sum(total(db, 0, k) > 0 for k in PRODUCTS)
+    label = t("В наличии", "In stock")
+    status = (
+        t("Заказы на паузе", "Orders paused")
+        if not active
+        else t("Оплата отключена", "Payment disabled")
+    )
     return (
-        f"<b>{BRAND}</b> → "
-        + ui.title(t("Нейросети и подписки", "AI tools and subscriptions"))
-        + (" · Platega test" if review.REVIEW else ""),
+        f"<b>{BRAND}</b>  ·  "
+        + t("Нейросети и подписки", "AI tools and subscriptions")
+        + f"\n<blockquote>{label}   <b>{available} / {len(PRODUCTS)}</b>     ·     {status}</blockquote>"
+        + ("\n<i>Platega test</i>" if review.REVIEW else ""),
         keys,
     )
 
@@ -1158,9 +1196,10 @@ def admin_page(db, uid, action, msg, typing):
         clients = count("SELECT count(*) FROM users")
         tickets = count("SELECT count(*) FROM tickets WHERE status='open'")
         queued = count("SELECT count(*) FROM queue WHERE status='queued'")
-        return screen(
+        status = "Каталог открыт" if active else "Заказы на паузе"
+        return paired(
             "Управление",
-            "",
+            f"<blockquote>{status}   ·   Оплата отключена\nКлиенты   <b>{clients}</b>    Обращения   <b>{tickets}</b>    Очередь   <b>{queued}</b></blockquote>",
             [
                 button(f"Клиенты · {clients}", "a:m:find", "primary"),
                 button("Склад", "a:m:stock", "primary"),
@@ -1170,7 +1209,7 @@ def admin_page(db, uid, action, msg, typing):
             row("Логотипы каталога", "a:icons"),
             [
                 button("Объявление", "a:post"),
-                button(f"Отчёты · В очереди · {queued}", "a:stats"),
+                button("Отчёты", "a:stats"),
             ],
             row(
                 "Приостановить заказы" if active else "Открыть каталог",
@@ -1368,11 +1407,19 @@ class APIError(Exception):
 
 
 def call(method, **params):
-    response = http.post(
-        "https://api.telegram.org/bot" + TOKEN + "/" + method,
-        json=params,
-        timeout=(8, 45),
-    )
+    url = "https://api.telegram.org/bot" + TOKEN + "/" + method
+    if method == "sendPhoto" and isinstance(params.get("photo"), Path):
+        file = params.pop("photo")
+        params["reply_markup"] = json.dumps(params["reply_markup"], ensure_ascii=False)
+        with file.open("rb") as stream:
+            response = http.post(
+                url,
+                data=params,
+                files={"photo": (file.name, stream, "image/jpeg")},
+                timeout=(8, 45),
+            )
+    else:
+        response = http.post(url, json=params, timeout=(8, 45))
     data = response.json()
     if not data.get("ok"):
         if "message is not modified" in data.get("description", ""):
@@ -1594,6 +1641,8 @@ def decorate(db, keys):
                 or data == "home"
             ):
                 group = "back"
+            elif "web_app" in b:
+                group = "shop"
             elif data == "a:panel":
                 group = "admin"
             elif data.startswith("qty:"):
@@ -1620,6 +1669,33 @@ def decorate(db, keys):
 
 
 def display(uid, body, markup, message):
+    banner = Path(__file__).parent / "web" / "banner.jpg"
+    home = any(
+        b.get("callback_data") == "shop"
+        for line in markup["inline_keyboard"]
+        for b in line
+    )
+    if (
+        not message
+        and home
+        and BRAND == "Falling Soul Shop"
+        and banner.is_file()
+        and len(body) < 900
+    ):
+        try:
+            return call(
+                "sendPhoto",
+                chat_id=uid,
+                photo=banner,
+                caption=body,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+        except APIError as exc:
+            if exc.args[0] != 400:
+                raise
+            # A client/server that rejects the image still gets a usable menu.
+
     if len(body) <= 4096:
         return ui.render(call, uid, body, markup, message)
     rich = {
@@ -1741,12 +1817,18 @@ def main():
         raise SystemExit("Set BOT_TOKEN")
     db = connect(DB)
     bot = None
+    server = None
     pause = 2
     while True:
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v13 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v14 | payments off", flush=True)
+            if APP_URL and not server:
+                try:
+                    server = miniapp.serve(sys.modules[__name__], DB, bot, TOKEN)
+                except (OSError, ValueError, ImportError) as err:
+                    raise SystemExit(f"Mini App failed to start: {err}") from err
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(

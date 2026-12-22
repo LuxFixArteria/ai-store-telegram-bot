@@ -2,6 +2,8 @@
 
 import hashlib
 import main as m
+
+m.APP_URL = ""
 from itertools import count
 
 A, U, V = 101, 202, 303
@@ -371,6 +373,10 @@ for user, actions in [
         rows = result["reply_markup"]["inline_keyboard"]
         if action == "home":
             assert list(map(len, rows)) == [1, 2, 2, 2, 2, 1, 1]
+        elif action in ("profile", "lang", "a:panel"):
+            assert (
+                2 in map(len, rows) and max(map(len, rows)) == 2 and len(rows[-1]) == 1
+            )
         else:
             assert all(len(row) == 1 for row in rows), action
         if action != "home":
