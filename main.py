@@ -205,9 +205,8 @@ def accepted(db, uid, action, msg, bot):
         return screen("403", tr("Нет доступа.", "Access denied."), home)
     if can_manage(db, uid) and not action.startswith(("a:m:ok:", "a:roles:ok:")):
         db.execute("DELETE FROM staff_pending WHERE actor=?", (uid,))
-    if action in ("ru", "en", "RUB", "USDT"):
-        field = "lang" if action in ("ru", "en") else "currency"
-        db.execute(f"UPDATE users SET {field}=? WHERE uid=?", (action, uid))
+    if action in ("ru", "en"):
+        db.execute("UPDATE users SET lang=? WHERE uid=?", (action, uid))
         action = "home"
     if action in ("mute", "unmute"):
         db.execute(
@@ -228,12 +227,12 @@ def accepted(db, uid, action, msg, bot):
         )
         return paired(
             tr("Профиль", "Profile"),
-            f"<blockquote>{tr('Баланс', 'Balance')}   <b>{money(total(db, uid))}</b>\nID   <code>{uid}</code></blockquote>\n{tr('С нами с', 'Joined')}   {user['joined']}\n{tr('Валюта', 'Currency')}   {user['currency']}",
+            f"<blockquote>{tr('Баланс', 'Balance')}   <b>{money(total(db, uid))}</b>\nID   <code>{uid}</code></blockquote>\n{tr('С нами с', 'Joined')}   {user['joined']}",
             [
                 button(tr("Каталог", "Catalog"), "shop"),
                 button(tr("Цены и тарифы", "Prices"), "prices"),
             ],
-            [button(tr("Язык", "Language"), "lang"), button("₽ / USDT", "currency")],
+            row(tr("Язык", "Language"), "lang"),
             switch,
             home,
         )
@@ -440,21 +439,6 @@ def accepted(db, uid, action, msg, bot):
             [button("Русский", "ru"), button("English", "en")],
             home,
         )
-    if action == "currency":
-        return paired(
-            tr("Валюта", "Currency"),
-            tr("Выбрано", "Selected")
-            + " · <b>"
-            + user["currency"]
-            + "</b>\n"
-            + tr(
-                "Цены каталога и баланс указаны в рублях. Конвертация отключена.",
-                "Catalog prices and balance are in RUB. Conversion is disabled.",
-            ),
-            [button("RUB · ₽", "RUB"), button("USDT", "USDT")],
-            home,
-        )
-
     ru = db.execute("SELECT lang FROM users WHERE uid=?", (uid,)).fetchone()[0] == "ru"
 
     def t(r, e):
@@ -471,7 +455,6 @@ def accepted(db, uid, action, msg, bot):
                 button(t("Баланс", "Balance"), "balance"),
                 button(t("Язык", "Language"), "lang"),
             ],
-            row("₽ / USDT", "currency"),
             row(t("Реферальная программа", "Referral program"), "ref"),
             row(t("Политика конфиденциальности", "Privacy policy"), "privacy"),
             row(t("Пользовательское соглашение", "Terms of use"), "terms"),
@@ -1107,6 +1090,109 @@ def roles(db, uid, action, msg, typing):
     )
 
 
+def metrics(db, days, panel):
+    # The registration date is stored as a UTC date, so use whole calendar days.
+    start = db.execute("SELECT date('now',?)", (f"-{days-1} days",)).fetchone()[0]
+    users, invited = db.execute(
+        "SELECT count(*), count(parent) FROM users WHERE joined>=?", (start,)
+    ).fetchone()
+    deliveries = dict(
+        db.execute(
+            """SELECT m.sku, count(*) FROM movements m JOIN queue q ON m.qid=q.id
+           WHERE m.sku!='' AND m.target>0 AND m.stamp>=? AND q.status='sent'
+           GROUP BY m.sku""",
+            (start,),
+        )
+    )
+    issues = db.execute(
+        """SELECT count(*) FROM movements m JOIN queue q ON m.qid=q.id
+           WHERE m.sku!='' AND m.target>0 AND m.stamp>=? AND q.status IN ('failed','unknown')""",
+        (start,),
+    ).fetchone()[0]
+    periods = {1: "Сегодня", 7: "7 дней", 30: "30 дней"}
+    stats = [
+        f"{periods[days]} · с {start} UTC",
+        f"Новых пользователей   <b>{users}</b>   ·   По приглашению   <b>{invited}</b>",
+        f"\nУспешные выдачи   <b>{sum(deliveries.values())}</b>",
+        *[f"{name}   ·   {deliveries.get(k,0)}" for k, (name, _) in PRODUCTS.items()],
+        f"\nОшибки или неизвестный статус   <b>{issues}</b>",
+    ]
+    return paired(
+        "Аналитика",
+        "\n".join(stats),
+        [button(label, f"a:metrics:{n}") for n, label in periods.items()],
+        row("Обновить", f"a:metrics:{days}"),
+        panel,
+    )
+
+
+def stock_watch(db, uid, action, panel):
+    key = f"threshold:{uid}"
+    if action in ("a:low:0", "a:low:1", "a:low:3", "a:low:5"):
+        put(db, key, action.split(":")[-1])
+    limit = int(pref(db, key, "1"))
+    low = sorted((total(db, 0, k), k) for k in PRODUCTS)
+    options = [
+        row(f"{PRODUCTS[k][0]} · {n} шт.", "a:m:item:" + k)
+        for n, k in low
+        if n <= limit
+    ]
+    return paired(
+        "Мало товара",
+        f"Ваш порог   ·   <b>{limit} шт.</b>\n"
+        + (
+            "Выберите товар, чтобы изменить остаток или цену."
+            if options
+            else "Все остатки выше порога."
+        ),
+        *options,
+        [button(f"≤ {n}", f"a:low:{n}") for n in (0, 1, 3, 5)],
+        row("Обновить", "a:low"),
+        panel,
+    )
+
+
+def order_lookup(db, uid, msg, typing, panel):
+    code = msg.get("text", "").strip().lstrip("№#").upper()
+    result = None
+    if typing and re.fullmatch("[A-Z][0-9]{4}", code):
+        result = db.execute(
+            """SELECT s.sku,s.used_by,m.target,m.stamp,q.status
+               FROM stock_labels s LEFT JOIN movements m ON s.used_by=m.id
+               LEFT JOIN queue q ON m.qid=q.id WHERE upper(s.label)=?""",
+            (code,),
+        ).fetchone()
+    if not result:
+        waiting(db, uid, "a:lookup")
+        return screen(
+            "Поиск заказа",
+            ("Заказ не найден. " if typing else "")
+            + "Введите номер со склада, например A1234.",
+            panel,
+        )
+    status = "На складе" if result["used_by"] is None else "Списан со склада"
+    if result["target"]:
+        status = {
+            "sent": "Выдача отправлена",
+            "queued": "В очереди",
+            "sending": "Отправляется",
+            "failed": "Ошибка отправки",
+            "unknown": "Проверьте доставку вручную",
+        }.get(result["status"], "Статус неизвестен")
+    details = [PRODUCTS[result["sku"]][0], f"Статус   ·   <b>{status}</b>"]
+    if result["stamp"]:
+        details.append(f"Операция   ·   {result['stamp']} UTC")
+    if result["target"]:
+        details.append(f"Получатель   ·   <code>{result['target']}</code>")
+    return screen(
+        "Заказ №" + code,
+        "\n".join(details),
+        row("Найти другой", "a:lookup"),
+        row("Карточка товара", "a:m:item:" + result["sku"]),
+        panel,
+    )
+
+
 def admin_page(db, uid, action, msg, typing):
     if not can_manage(db, uid):
         raise PermissionError
@@ -1123,6 +1209,12 @@ def admin_page(db, uid, action, msg, typing):
     cancel = row("Отмена", "a:panel")
     inbox = row("Все обращения", "a:list:0")
     count = lambda sql, *params: db.execute(sql, params).fetchone()[0]
+    if action in ("a:metrics:1", "a:metrics:7", "a:metrics:30"):
+        return metrics(db, int(action.split(":")[-1]), panel)
+    if action == "a:low" or action.startswith("a:low:"):
+        return stock_watch(db, uid, action, panel)
+    if action == "a:lookup":
+        return order_lookup(db, uid, msg, typing, panel)
     if action.startswith("a:m:"):
         return manage(db, uid, action, msg, typing)
     if action.startswith("a:icon:"):
@@ -1201,12 +1293,14 @@ def admin_page(db, uid, action, msg, typing):
                 button(f"Клиенты · {clients}", "a:m:find", "primary"),
                 button("Склад", "a:m:stock", "primary"),
             ],
-            [button(f"Входящие · {tickets}", "a:list:0"), button("Журнал", "a:m:log")],
+            [button("Поиск заказа", "a:lookup"), button("Мало товара", "a:low")],
+            [button("Аналитика", "a:metrics:7"), button("Журнал", "a:m:log")],
+            row(f"Входящие · {tickets}", "a:list:0"),
             *([row("Администраторы", "a:roles")] if admin(uid) else []),
             [button("Значки", "a:icons"), button("Mini App", "a:app")],
             [
                 button("Объявление", "a:post"),
-                button("Отчёты", "a:stats"),
+                button("Отчёты рассылок", "a:stats"),
             ],
             row(
                 "Приостановить заказы" if active else "Открыть каталог",
@@ -1821,7 +1915,6 @@ def handle(db, u, bot):
         "profile",
         "help",
         "lang",
-        "currency",
         "balance",
         "ref",
         "prices",
@@ -1861,15 +1954,31 @@ def main():
         poll(db, cleanup)
 
 
+def sync_chat_menu(url):
+    """Update Telegram's default private-chat button without sending any messages."""
+    wanted = {"type": "web_app", "text": "Магазин", "web_app": {"url": url}}
+
+    def matches():
+        current = call("getChatMenuButton")
+        return all(current.get(k) == v for k, v in wanted.items())
+
+    if not matches():
+        call("setChatMenuButton", menu_button=wanted)
+        if not matches():
+            raise ValueError("Menu verification failed")
+    print("Telegram menu · web_app verified", flush=True)
+
+
 def poll(db, cleanup):
     bot = None
     server = None
+    next_menu_sync = 0 if APP_URL else None
     pause = 2
     while True:
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v15 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v16 | payments off", flush=True)
             if (APP_URL or (os.getenv("BOT_ID") and os.getenv("PORT"))) and not server:
                 try:
                     server = miniapp.serve(sys.modules[__name__], DB, bot, TOKEN)
@@ -1882,6 +1991,15 @@ def poll(db, cleanup):
                     )
                 except (OSError, ValueError, ImportError) as err:
                     raise SystemExit(f"Mini App failed to start: {err}") from err
+            if next_menu_sync is not None and time.monotonic() >= next_menu_sync:
+                try:
+                    sync_chat_menu(APP_URL)
+                    next_menu_sync = None
+                except (APIError, requests.RequestException, ValueError) as err:
+                    logging.warning(
+                        "Menu setup retry in 5 minutes: %s", type(err).__name__
+                    )
+                    next_menu_sync = time.monotonic() + 300
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(

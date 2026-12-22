@@ -377,7 +377,7 @@ for user, actions in [
         assert log[-1][0] == "editMessageText", action
         rows = result["reply_markup"]["inline_keyboard"]
         if action == "home":
-            assert list(map(len, rows)) == [1, 2, 2, 1, 1, 1, 1]
+            assert list(map(len, rows)) == [1, 2, 2, 1, 1, 1]
         elif action in ("profile", "lang", "a:panel", "a:icons", "currency"):
             assert (
                 2 in map(len, rows) and max(map(len, rows)) == 2 and len(rows[-1]) == 1
@@ -391,13 +391,14 @@ for user, actions in [
             assert "·  " not in line[0]["text"]
 for who in (A, U):
     rows = click(who, "ru")["reply_markup"]["inline_keyboard"]
-    assert list(map(len, rows)) == [1, 2, 2, 1, 1, 1, 1] + ([1] if who == A else [])
+    assert list(map(len, rows)) == [1, 2, 2, 1, 1, 1] + ([1] if who == A else [])
     assert rows[0][0]["text"] == "Открыть магазин" and rows[0][0]["style"] == "success"
-    assert rows[5][0]["text"] == "Политика конфиденциальности"
-    assert rows[6][0]["text"] == "Пользовательское соглашение"
+    assert rows[4][0]["text"] == "Политика конфиденциальности"
+    assert rows[5][0]["text"] == "Пользовательское соглашение"
     assert [b["callback_data"] for b in rows[1]] == ["profile", "help"]
     assert [b["callback_data"] for b in rows[2]] == ["balance", "lang"]
-    assert rows[3][0]["callback_data"] == "currency"
+    assert rows[3][0]["callback_data"] == "ref"
+    assert "USDT" not in str(rows)
 print("PASS: paired home shortcuts, full document labels and in-place navigation")
 
 click(U, "ru")
@@ -552,3 +553,30 @@ act(A, "one", seq=90000)
 assert num("select json_array_length(items) from intake") == 1
 click(A, "home")
 print("PASS: 10 separate entries, multiline data, unique numbers, no double submit")
+for legacy_action in ("home", "profile", "currency", "USDT", "RUB"):
+    page = str(click(U, legacy_action))
+    assert "USDT" not in page and "Валюта" not in page and "currency" not in page
+for action in ("a:lookup", "a:low:3", "a:metrics:7"):
+    assert "Нет доступа" in click(U, action)["text"]
+click(A, "a:lookup")
+assert "не найден" in act(A, "xyz")["text"]
+order = act(A, codes[0].lower())["text"]
+assert "На складе" in order and codes[0] in order and "Описание" not in order
+click(A, "a:low:5")
+assert m.pref(db, f"threshold:{A}") == "5"
+assert "5 шт." in click(A, "a:low")["text"]
+for days in (1, 7, 30):
+    assert "Успешные выдачи" in click(A, f"a:metrics:{days}")["text"]
+assert "a:lookup" in str(click(A, "a:panel"))
+url = "https://example.org/"
+expected = {"type": "web_app", "text": "Магазин", "web_app": {"url": url}}
+with patch.object(
+    m, "call", side_effect=[{"type": "default"}, True, expected]
+) as telegram:
+    m.sync_chat_menu(url)
+    assert telegram.call_args_list[1].args == ("setChatMenuButton",)
+    assert telegram.call_args_list[1].kwargs == {"menu_button": expected}
+with patch.object(m, "call", return_value=expected) as telegram:
+    m.sync_chat_menu(url)
+    assert telegram.call_count == 1
+print("PASS: currency removed, order lookup, low stock, metrics, verified default menu")

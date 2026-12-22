@@ -82,7 +82,7 @@ def run():
     assert method == "sendRichMessage"
     rich = reply["rich_message"]["html"]
     rows = re.findall(r"<tg-button-row>(.*?)</tg-button-row>", rich)
-    assert [row.count("<tg-button ") for row in rows] == [1, 2, 2, 1, 1, 1, 1]
+    assert [row.count("<tg-button ") for row in rows] == [1, 2, 2, 1, 1, 1]
     assert 'type="web_app" url="https://test.bothost.tech/" style="success"' in rows[0]
     assert rich.count("style=") == 1 and rich.count("<tg-emoji ") == 7
     assert "a:panel" not in rich and "a:panel" in str(act(owner, "/start"))
