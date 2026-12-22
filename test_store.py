@@ -573,10 +573,24 @@ expected = {"type": "web_app", "text": "Магазин", "web_app": {"url": url}
 with patch.object(
     m, "call", side_effect=[{"type": "default"}, True, expected]
 ) as telegram:
-    m.sync_chat_menu(url)
+    assert m.sync_chat_menu(url)
     assert telegram.call_args_list[1].args == ("setChatMenuButton",)
     assert telegram.call_args_list[1].kwargs == {"menu_button": expected}
 with patch.object(m, "call", return_value=expected) as telegram:
-    m.sync_chat_menu(url)
+    assert m.sync_chat_menu(url)
     assert telegram.call_count == 1
 print("PASS: currency removed, order lookup, low stock, metrics, verified default menu")
+
+with patch.object(
+    m,
+    "call",
+    side_effect=[
+        {"type": "default"},
+        True,
+        {"type": "default"},
+        dict(expected, web_app={"url": url.rstrip("/")}),
+    ],
+) as telegram:
+    assert not m.sync_chat_menu(url)
+    assert m.sync_chat_menu(url, update=False)
+    assert telegram.call_count == 4

@@ -1255,8 +1255,17 @@ def admin_page(db, uid, action, msg, typing):
                 "Публичный адрес не задан. Включите автоматический домен на Bothost и пересоберите проект. Если адрес не подставился, укажите его в MINI_APP_URL."
             )
         )
+        if APP_URL:
+            verified = pref(db, "menu_verified") == APP_URL
+            info += "\n\nКнопка «Магазин»   ·   " + (
+                "подтверждена Telegram" if verified else "ожидает подтверждения"
+            )
         return screen(
-            "Mini App", info, [ui.storefront("Открыть магазин", APP_URL)], panel
+            "Mini App",
+            info,
+            [ui.storefront("Открыть магазин", APP_URL)],
+            row("Обновить статус", "a:app"),
+            panel,
         )
     if action == "a:icons":
         return paired(
@@ -1954,31 +1963,40 @@ def main():
         poll(db, cleanup)
 
 
-def sync_chat_menu(url):
-    """Update Telegram's default private-chat button without sending any messages."""
+def sync_chat_menu(url, *, update=True):
+    """Check only the public fields we control, allowing Telegram's URL normalization."""
     wanted = {"type": "web_app", "text": "Магазин", "web_app": {"url": url}}
 
     def matches():
         current = call("getChatMenuButton")
-        return all(current.get(k) == v for k, v in wanted.items())
+        return (
+            current.get("type") == "web_app"
+            and current.get("text") == wanted["text"]
+            and current.get("web_app", {}).get("url", "").rstrip("/") == url.rstrip("/")
+        )
 
     if not matches():
+        if not update:
+            return False
         call("setChatMenuButton", menu_button=wanted)
+        # A successful write can be followed by a stale read on a different server.
         if not matches():
-            raise ValueError("Menu verification failed")
+            return False
     print("Telegram menu · web_app verified", flush=True)
+    return True
 
 
 def poll(db, cleanup):
     bot = None
     server = None
     next_menu_sync = 0 if APP_URL else None
+    menu_attempt = 0
     pause = 2
     while True:
         try:
             if not bot:
                 bot = call("getMe")["username"]
-                print(f"Started @{bot} | catalog-v16 | payments off", flush=True)
+                print(f"Started @{bot} | catalog-v16.1 | payments off", flush=True)
             if (APP_URL or (os.getenv("BOT_ID") and os.getenv("PORT"))) and not server:
                 try:
                     server = miniapp.serve(sys.modules[__name__], DB, bot, TOKEN)
@@ -1993,13 +2011,23 @@ def poll(db, cleanup):
                     raise SystemExit(f"Mini App failed to start: {err}") from err
             if next_menu_sync is not None and time.monotonic() >= next_menu_sync:
                 try:
-                    sync_chat_menu(APP_URL)
-                    next_menu_sync = None
-                except (APIError, requests.RequestException, ValueError) as err:
-                    logging.warning(
-                        "Menu setup retry in 5 minutes: %s", type(err).__name__
+                    verified = sync_chat_menu(
+                        APP_URL, update=menu_attempt not in (1, 2)
                     )
-                    next_menu_sync = time.monotonic() + 300
+                except (APIError, requests.RequestException, ValueError) as err:
+                    logging.warning("Menu API: %s", type(err).__name__)
+                    verified = False
+                with db:
+                    put(db, "menu_verified", APP_URL if verified else "")
+                if verified:
+                    next_menu_sync = None
+                else:
+                    delay = (15, 60, 300)[min(menu_attempt, 2)]
+                    menu_attempt += 1
+                    logging.info(
+                        "Menu verification pending, next check in %s seconds", delay
+                    )
+                    next_menu_sync = time.monotonic() + delay
             deliver(db)
             offset = db.execute("SELECT offset FROM state WHERE id=1").fetchone()
             busy = db.execute(
